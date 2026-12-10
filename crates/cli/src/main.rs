@@ -142,6 +142,8 @@ enum Command {
         #[arg(value_parser = ["kill", "keep"])]
         answer: String,
     },
+    /// Print how agents should use pinch, for this version.
+    Guide,
     /// Quit the engine (managed processes keep running).
     Quit,
     /// Detect agent harnesses and install the pinch skill.
@@ -219,7 +221,7 @@ fn snapshot() -> Result<Snapshot> {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     let json = cli.json;
-    if !matches!(cli.command, Command::Setup { .. }) {
+    if !matches!(cli.command, Command::Setup { .. } | Command::Guide) {
         setup::first_run(json);
     }
     match cli.command {
@@ -409,6 +411,7 @@ fn run() -> Result<()> {
             println!("done");
         }
         Command::Setup { yes } => setup::run(yes)?,
+        Command::Guide => print!("{GUIDE}"),
         Command::Quit => {
             if pinch_client::request(&Request::Shutdown).is_ok() {
                 let deadline = Instant::now() + Duration::from_secs(5);
@@ -426,6 +429,10 @@ fn run() -> Result<()> {
     }
     Ok(())
 }
+
+/// The agent instructions. The installed skill only points here, so they stay
+/// current when Pinch updates without reinstalling the skill.
+const GUIDE: &str = include_str!("guide.md");
 
 /// Exit status when a job is still running at the timeout, as `timeout(1)` uses.
 const STILL_RUNNING: i32 = 124;

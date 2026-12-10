@@ -12,6 +12,9 @@ workflows. Keep it current when those change.
 - The owner is new to Rust: briefly explain non-obvious Rust choices
   (ownership, lifetimes, async, unsafe/objc2) in PR descriptions or chat,
   not in code comments.
+- Agent instructions live in `crates/cli/src/guide.md` (`pinch guide`). Keep
+  `skill/SKILL.md` a short pointer: installed skills change only when users
+  rerun setup.
 - Before finishing a change: `cargo fmt`, `cargo clippy --workspace`, `cargo test --workspace`.
 
 ## Local development preview

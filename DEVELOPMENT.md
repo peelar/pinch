@@ -135,8 +135,9 @@ PIDs and are re-adopted after restart. The CLI symlink and saved state stay put.
 Existing installations need one installer upgrade to gain the updater.
 
 You can also rerun the installer to update. It shuts down the matching engine
-before replacing the bundle; managed servers and saved state survive. Run `pinch setup` explicitly
-after upgrading to refresh installed agent skills. Installer options include:
+before replacing the bundle; managed servers and saved state survive. The installed skill only
+points agents at `pinch guide`, which ships with the CLI, so updates reach agents
+without rerunning `pinch setup`. Installer options include:
 
 - `--no-modify-path`: leave shell configuration alone.
 - `--version v0.1.0`: choose a published version.

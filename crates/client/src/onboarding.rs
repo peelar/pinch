@@ -93,3 +93,24 @@ pub fn mark_done() {
     }
     let _ = std::fs::write(path, "");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::SKILL;
+
+    /// Installed skills only change when someone reruns setup, so the skill
+    /// stays a pointer to `pinch guide`, which updates with the app.
+    #[test]
+    fn skill_stays_a_short_pointer_to_the_guide() {
+        let body = SKILL
+            .splitn(3, "---")
+            .nth(2)
+            .expect("skill has frontmatter");
+        assert!(body.contains("`pinch guide`"));
+        let words = body.split_whitespace().count();
+        assert!(
+            words <= 50,
+            "skill body has {words} words; put instructions in crates/cli/src/guide.md"
+        );
+    }
+}
