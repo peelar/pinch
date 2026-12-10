@@ -213,7 +213,7 @@ pub fn app_entries(
                 memory_bytes: servers
                     .iter()
                     .filter_map(|p| p.metrics)
-                    .map(|m| m.rss_bytes)
+                    .map(|m| m.memory_bytes)
                     .sum(),
             });
         entries.push((app, Some(runs)));
@@ -497,7 +497,7 @@ impl Popover {
         let rss: u64 = live
             .iter()
             .filter_map(|p| p.metrics)
-            .map(|m| m.rss_bytes)
+            .map(|m| m.memory_bytes)
             .sum();
         let summary = if self.snapshot.loading {
             "Loading…".to_string()
@@ -787,7 +787,7 @@ impl Popover {
         };
         subtitle.extend(p.ports.first().map(|port| format!(":{port}")));
         let (primary, secondary) = match p.metrics {
-            Some(m) => (bytes(m.rss_bytes), format!("{:.0}% CPU", m.cpu_percent)),
+            Some(m) => (bytes(m.memory_bytes), format!("{:.0}% CPU", m.cpu_percent)),
             None => ("starting".into(), String::new()),
         };
 
@@ -1290,8 +1290,8 @@ impl Popover {
                     theme,
                 )))
                 .child(settings_section("Agents", None, theme).child(setting_row(
-                    "Wait for each other's heavy jobs",
-                    "Agents may hold back an end-to-end suite or build until other agents' jobs finish. Off, they start jobs right away.",
+                    "Let agents wait for each other's jobs",
+                    "Agents may hold back a test run or build until other agents' jobs finish. Off, they start jobs right away.",
                     agents_wait,
                     theme,
                 )))

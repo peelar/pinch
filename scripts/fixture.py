@@ -106,7 +106,7 @@ class Fixture:
                 self.snapshot["processes"].remove(process)
             else:
                 process.update(status={"state": "running"}, started_at_ms=self.epoch_ms,
-                               metrics={"cpu_percent": 0, "rss_bytes": 80 * 1024**2})
+                               metrics={"cpu_percent": 0, "memory_bytes": 80 * 1024**2})
                 self.snapshot["decisions"] = [d for d in self.snapshot["decisions"]
                                               if d["process"] != process["id"]]
                 return {"type": "process", "process": deepcopy(process)}

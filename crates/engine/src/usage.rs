@@ -224,7 +224,7 @@ fn launcher(sample: &Sample, bundle: &str, by_pid: &HashMap<u32, &Sample>) -> Op
 /// reports it. Resident size double-counts pages shared between an app's
 /// helpers. `None` for processes we may not inspect (other users, root).
 #[cfg(target_os = "macos")]
-fn footprint(pid: u32) -> Option<u64> {
+pub(crate) fn footprint(pid: u32) -> Option<u64> {
     let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
     // SAFETY: the buffer is a rusage_info_v2, matching the requested flavor.
     let result = unsafe {
@@ -239,7 +239,7 @@ fn footprint(pid: u32) -> Option<u64> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn footprint(_pid: u32) -> Option<u64> {
+pub(crate) fn footprint(_pid: u32) -> Option<u64> {
     None
 }
 

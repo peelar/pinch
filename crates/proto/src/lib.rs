@@ -284,7 +284,9 @@ pub struct JobRun {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Metrics {
     pub cpu_percent: f32,
-    pub rss_bytes: u64,
+    /// Memory as Activity Monitor reports it, like [`AppUsage::memory_bytes`].
+    #[serde(alias = "rss_bytes")]
+    pub memory_bytes: u64,
 }
 
 /// Cached whole-computer counters, sampled by the engine independently of clients.
@@ -378,8 +380,8 @@ pub enum NotificationStatus {
 /// Choices made in Configuration that the engine keeps and agents read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
-    /// The user lets agents hold back a heavy job until other agents' jobs
-    /// finish. Off, agents start jobs as soon as they need them.
+    /// The user lets agents hold back a job until other agents' jobs finish.
+    /// Off, agents start jobs as soon as they need them.
     #[serde(default)]
     pub agents_wait_for_jobs: bool,
 }
@@ -696,6 +698,12 @@ mod tests {
         let json = serde_json::to_string(&response).unwrap();
         assert_eq!(json, r#"{"type":"logs","text":"ready"}"#);
         serde_json::from_str::<Response>(&json).unwrap();
+    }
+
+    #[test]
+    fn metrics_saved_as_resident_size_still_load() {
+        let old: Metrics = serde_json::from_str(r#"{"cpu_percent": 1.0, "rss_bytes": 5}"#).unwrap();
+        assert_eq!(old.memory_bytes, 5);
     }
 
     #[test]

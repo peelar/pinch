@@ -745,14 +745,14 @@ impl Engine {
             let entry = &mut inner.entries[i];
             entry.info.metrics = Some(Metrics {
                 cpu_percent: cpu,
-                rss_bytes: rss,
+                memory_bytes: rss,
             });
             let peak = entry.info.peak.get_or_insert(Metrics {
                 cpu_percent: 0.0,
-                rss_bytes: 0,
+                memory_bytes: 0,
             });
             peak.cpu_percent = peak.cpu_percent.max(cpu);
-            peak.rss_bytes = peak.rss_bytes.max(rss);
+            peak.memory_bytes = peak.memory_bytes.max(rss);
             entry.info.ports = ports;
             entry.info.last_output_ms = entry
                 .info
@@ -934,7 +934,7 @@ impl Engine {
                 log_path: None,
                 metrics: Some(Metrics {
                     cpu_percent: cpu,
-                    rss_bytes: rss,
+                    memory_bytes: rss,
                 }),
                 job: false,
                 peak: None,
@@ -975,9 +975,9 @@ impl Engine {
 
 fn memory_estimate(metrics: Option<Metrics>) -> String {
     match metrics {
-        Some(m) if m.rss_bytes > 0 => format!(
+        Some(m) if m.memory_bytes > 0 => format!(
             "About {:.0} MB RAM in its process tree could be freed by stopping it.",
-            m.rss_bytes as f64 / 1_048_576.0
+            m.memory_bytes as f64 / 1_048_576.0
         ),
         _ => "Stop it to release its resources?".into(),
     }
@@ -1208,14 +1208,17 @@ fn descendants(children: &HashMap<u32, Vec<u32>>, root: u32) -> HashSet<u32> {
 fn tree_usage(sys: &System, tree: &HashSet<u32>, cpu_advanced: &HashSet<u32>) -> (f32, u64) {
     tree.iter()
         .filter_map(|pid| sys.process(Pid::from_u32(*pid)))
-        .fold((0.0, 0), |(cpu, rss), p| {
+        .fold((0.0, 0), |(cpu, memory), p| {
+            let pid = p.pid().as_u32();
             (
-                cpu + if cpu_advanced.contains(&p.pid().as_u32()) {
+                cpu + if cpu_advanced.contains(&pid) {
                     p.cpu_usage()
                 } else {
                     0.0
                 },
-                rss + p.memory(),
+                // Resident size drops when macOS compresses idle pages, which
+                // would understate a job's cost beside the usage list.
+                memory + usage::footprint(pid).unwrap_or_else(|| p.memory()),
             )
         })
 }
@@ -1494,7 +1497,7 @@ mod identity_tests {
         job.project = Some("/repos/web".into());
         job.peak = Some(Metrics {
             cpu_percent: 400.0,
-            rss_bytes: 8 << 30,
+            memory_bytes: 8 << 30,
         });
         let mut server = job.clone();
         server.job = false;

@@ -1,9 +1,9 @@
 ---
 name: pinch
-description: Start, find, read logs from and stop dev servers (pnpm dev, next dev, vite, etc.) and heavy jobs (end-to-end test suites, full test runs, large builds) through the `pinch` CLI instead of running them directly. Use whenever you need a dev server, a port, server logs, or are about to run a resource-heavy job, so you never start duplicates, overload the machine while other agents run jobs, or leave forgotten servers running.
+description: Start, find, read logs from and stop dev servers (pnpm dev, next dev, vite, etc.) and long-running jobs (test suites, builds, type checks) through the `pinch` CLI instead of running them directly. Use whenever you need a dev server, a port, server logs, or are about to run a command that takes more than about a minute, so other agents can see it, you never start duplicates, and you never leave forgotten servers running.
 ---
 
-# pinch: dev servers and heavy jobs
+# pinch: dev servers and jobs
 
 Never start a dev server directly (`pnpm dev`, `npm run dev`, `next dev`, ...).
 Start it through `pinch` so it is registered and nobody starts a duplicate.
@@ -27,21 +27,24 @@ Start it through `pinch` so it is registered and nobody starts a duplicate.
 - If the user is asked whether to kill a stale server, `pinch inbox` shows the
   pending decisions. Leave them to the user.
 
-## Heavy jobs
+## Jobs
 
-Other agents may be running heavy jobs on this machine. Run end-to-end suites,
-full test runs and large builds as pinch jobs so everyone can see them.
+Run commands that take more than about a minute (test suites, builds, type
+checks) as pinch jobs so other agents on this machine can see them. Run quick
+commands directly: a job's output goes to its log, not your terminal.
 
-1. Check first: `pinch load` (or `--json`). It shows machine CPU, RAM and
-   memory pressure, every running job from any agent or worktree with its
-   usage and estimated time left, what this project's jobs peaked at in their
-   last successful run, and whether the user lets agents wait for each other.
+1. Check first: `pinch load` (or `--json`). It shows machine CPU, available
+   RAM and memory pressure; every running job from any agent or worktree with
+   its usage and estimated time left; the biggest processes pinch did not
+   start; what this project's jobs cost in their last successful run; and
+   whether the user lets agents wait for each other.
 2. Only the user decides whether you may hold a job back. If `pinch load`
    says waiting is off (`"agents_wait_for_jobs": false`), start your job right
    away; never delay or skip it on your own because of machine load. If
-   waiting is allowed and memory pressure is not normal, or available RAM is
-   below the job's last peak memory, wait for the running job that uses the
-   most: `pinch wait <id>`. Then check again.
+   waiting is allowed, judge from those numbers whether your job fits beside
+   what is running, for example its last peak memory against available RAM
+   and memory pressure. If it does not, `pinch wait <id>` on the job in your
+   way, then check again.
 3. Start: `pinch ensure --job --harness claude-code --name e2e --wait -- pnpm test:e2e`.
    In the same checkout, an identical job that is already running is joined
    instead of started twice. Its result may predate your latest edits.

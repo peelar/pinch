@@ -25,23 +25,24 @@ Use `pinch` so every server is registered and no one starts a duplicate.
   that were started outside pinch too ("foreign"). Don't kill things you
   didn't start without asking.
 
-## Heavy jobs
+## Jobs
 
-Run end-to-end suites, full test runs and large builds as pinch jobs so other
-agents can see them.
+Run commands that take more than about a minute (test suites, builds, type
+checks) as pinch jobs so other agents can see them. Run quick commands
+directly: a job's output goes to its log.
 
 - Before starting one, run `pinch load`: machine CPU, RAM and memory pressure,
-  every running job with its usage and estimated time left, what this
-  project's jobs peaked at in their last successful run, and whether the user
-  lets agents wait for each other.
-- Only wait when `pinch load` says waiting is allowed. Then, if memory pressure
-  is not normal or available RAM is below the job's last peak, wait for a
-  running job with `pinch wait <id>` and check again. When waiting is off,
-  start the job right away.
+  every running job with its usage and estimated time left, the biggest
+  processes pinch did not start, what this project's jobs cost in their last
+  successful run, and whether the user lets agents wait for each other.
+- Only wait when `pinch load` says waiting is allowed. Then judge from those
+  numbers whether your job fits; if not, `pinch wait <id>` and check again.
+  When waiting is off, start the job right away.
 - Start: `pinch ensure --job --harness codex --name e2e --wait -- pnpm test:e2e`.
   An identical job already running in this checkout is joined, not repeated.
 - `pinch wait <id>` exits 0 when the job exits 0, 1 when it fails, and 124 on
-  `--timeout-secs`. Jobs keep running if your command times out.
+  `--timeout-secs`. Jobs keep running if your command times out. Read output
+  with `pinch logs <id> --tail 200`.
 ```
 
 ## Make it stick (optional)

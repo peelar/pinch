@@ -1,5 +1,5 @@
 //! `pinch`: the CLI agents use to start, find, inspect and stop dev servers
-//! and heavy jobs such as test suites.
+//! and jobs such as test suites.
 
 mod setup;
 
@@ -11,8 +11,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use pinch_client::{now_ms, project_root, request_autostart};
 use pinch_proto::{
-    AgentMetadata, Decision, DecisionAnswer, Harness, JobRun, MemoryPressure, Origin, ProcessInfo,
-    Request, Response, Settings, Spawn, Status, SystemMetrics,
+    AgentMetadata, AppUsage, Decision, DecisionAnswer, Harness, JobRun, MemoryPressure, Origin,
+    ProcessInfo, Request, Response, Settings, Spawn, Status, SystemMetrics,
 };
 
 #[derive(Parser)]
@@ -106,9 +106,9 @@ enum Command {
     },
     /// List managed and discovered processes.
     Ps,
-    /// Show how busy the computer is, which jobs are running, what this
-    /// project's jobs cost in their last successful run, and whether the user
-    /// lets agents wait for other agents' jobs.
+    /// Show how busy the computer is: running jobs, the biggest processes
+    /// Pinch did not start, what this project's jobs cost in their last
+    /// successful run, and whether the user lets agents wait for each other.
     Load,
     /// Show a process's logs.
     Logs {
@@ -190,6 +190,8 @@ struct Snapshot {
     system: SystemMetrics,
     job_runs: Vec<JobRun>,
     settings: Settings,
+    /// Heaviest groups of processes Pinch did not start.
+    apps: Vec<AppUsage>,
 }
 
 fn snapshot() -> Result<Snapshot> {
@@ -200,6 +202,7 @@ fn snapshot() -> Result<Snapshot> {
             system,
             job_runs,
             settings,
+            apps,
             ..
         } => Ok(Snapshot {
             processes,
@@ -207,6 +210,7 @@ fn snapshot() -> Result<Snapshot> {
             system,
             job_runs,
             settings,
+            apps,
         }),
         other => bail!("unexpected reply: {other:?}"),
     }
@@ -528,7 +532,10 @@ fn report_wait(waited: Waited, json: bool) -> i32 {
     status
 }
 
-/// `pinch load`: what an agent needs to decide whether another heavy job fits.
+/// Rows of other processes in `pinch load`'s text output; JSON has them all.
+const OTHER_ROWS: usize = 5;
+
+/// `pinch load`: what an agent needs to judge whether another job fits.
 fn load(json: bool) -> Result<()> {
     let mut snap = snapshot()?;
     if snap.system.cpu_percent.is_none() {
@@ -552,12 +559,16 @@ fn load(json: bool) -> Result<()> {
         .filter(|r| project.as_ref() == Some(&r.project))
         .collect();
     past.sort_by(|a, b| a.name.cmp(&b.name));
+    // Pinch's own jobs and servers are already excluded from this list.
+    let mut others: Vec<&AppUsage> = snap.apps.iter().collect();
+    others.sort_by_key(|a| std::cmp::Reverse(a.memory_bytes));
 
     if json {
         print_json(&serde_json::json!({
             "agents_wait_for_jobs": snap.settings.agents_wait_for_jobs,
             "system": snap.system,
             "running_jobs": running,
+            "other_processes": others,
             "project": project,
             "job_runs": past,
         }));
@@ -578,9 +589,9 @@ fn load(json: bool) -> Result<()> {
             let up_ms = now_ms().saturating_sub(p.started_at_ms);
             let (cpu, mem) = p
                 .metrics
-                .map(|m| (format!("{:.0}%", m.cpu_percent), bytes(m.rss_bytes)))
+                .map(|m| (format!("{:.0}%", m.cpu_percent), bytes(m.memory_bytes)))
                 .unwrap_or_else(|| ("-".into(), "-".into()));
-            let peak = p.peak.map_or("-".into(), |m| bytes(m.rss_bytes));
+            let peak = p.peak.map_or("-".into(), |m| bytes(m.memory_bytes));
             let left = snap
                 .job_runs
                 .iter()
@@ -616,6 +627,26 @@ fn load(json: bool) -> Result<()> {
         }
     }
     println!();
+    println!("OTHER PROCESSES (NOT STARTED THROUGH PINCH)");
+    if others.is_empty() {
+        println!("  none measured yet");
+    } else {
+        println!("  {:<26} {:>5} {:>7}  PROCESSES", "NAME", "CPU", "MEM");
+        for app in others.iter().take(OTHER_ROWS) {
+            let mut name = app.name.clone();
+            if let Some(instance) = &app.instance {
+                name.push_str(&format!(" ({})", instance.label()));
+            }
+            println!(
+                "  {:<26} {:>5} {:>7}  {}",
+                name,
+                format!("{:.0}%", app.cpu_percent),
+                bytes(app.memory_bytes),
+                app.process_count
+            );
+        }
+    }
+    println!();
     let project_name = project
         .as_deref()
         .and_then(|p| p.rsplit('/').next())
@@ -633,7 +664,7 @@ fn load(json: bool) -> Result<()> {
                 "  {:<14} {:>8} {:>9} {:>6} {:>7}  {} ago",
                 r.name,
                 format!("{:.0}%", r.peak.cpu_percent),
-                bytes(r.peak.rss_bytes),
+                bytes(r.peak.memory_bytes),
                 duration(r.duration_ms),
                 format!("exit {}", r.exit_code),
                 duration(now_ms().saturating_sub(r.finished_at_ms))
@@ -646,8 +677,8 @@ fn load(json: bool) -> Result<()> {
 /// What the user allows, phrased for the agent reading `pinch load`.
 fn waiting_line(settings: Settings) -> &'static str {
     if settings.agents_wait_for_jobs {
-        "waiting: allowed. If pressure isn't normal or RAM is below the last peak, \
-         `pinch wait <id>` first."
+        "waiting: allowed. Judge from the numbers below whether your job fits; \
+         `pinch wait <id>` if not."
     } else {
         "waiting: off. Start your job when you need it; don't hold it back for other jobs."
     }
@@ -774,7 +805,7 @@ fn print_table(processes: &[ProcessInfo]) {
         };
         let (cpu, mem) = p
             .metrics
-            .map(|m| (format!("{:.0}%", m.cpu_percent), bytes(m.rss_bytes)))
+            .map(|m| (format!("{:.0}%", m.cpu_percent), bytes(m.memory_bytes)))
             .unwrap_or_else(|| ("-".into(), "-".into()));
         let port = match p.ports.first() {
             Some(port) => format!(":{port}"),

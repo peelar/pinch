@@ -12,8 +12,9 @@ and what they're eating. When something looks forgotten, it asks whether you
 still need it.
 
 - **One server is enough.** Agents reuse existing servers instead of starting duplicates.
-- **Take turns on heavy jobs.** Agents see each other's test suites and builds,
-  their cost, and the machine's load, and wait instead of piling on.
+- **Take turns on long-running jobs.** Agents see each other's test runs and
+  builds, what they cost, and how busy the machine is. You decide whether they
+  may wait for each other.
 - **Know what's running.** Ports, logs, CPU, memory, and agent attribution in
   your menu bar.
 - **Clean up on your terms.** Stop unused processes or keep them running. Your servers survive

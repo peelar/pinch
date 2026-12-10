@@ -91,7 +91,7 @@ impl<'a> ProcessList<'a> {
 }
 
 fn ram(process: &ProcessInfo) -> u64 {
-    process.metrics.map_or(0, |m| m.rss_bytes)
+    process.metrics.map_or(0, |m| m.memory_bytes)
 }
 
 #[cfg(test)]
@@ -125,7 +125,7 @@ mod tests {
             log_path: None,
             metrics: Some(Metrics {
                 cpu_percent: cpu,
-                rss_bytes: ram,
+                memory_bytes: ram,
             }),
             job: false,
             peak: None,
@@ -200,7 +200,7 @@ mod tests {
         assert_eq!(list.recognized.len(), 1);
         assert_eq!(list.unmanaged.len(), 1);
         assert!(list.stale.is_empty());
-        assert_eq!(list.recognized[0].1.metrics.unwrap().rss_bytes, 200);
+        assert_eq!(list.recognized[0].1.metrics.unwrap().memory_bytes, 200);
     }
 
     #[test]

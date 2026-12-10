@@ -205,7 +205,7 @@ Jobs (`--job`) run to completion instead of serving a port. The engine records
 each job's peak CPU and memory and keeps one run per project and name in
 `job-runs.json`: the latest success, or the latest failure until one succeeds.
 A project is the main checkout that its worktrees share. `settings.json` holds
-**Wait for each other's heavy jobs** from Configuration, off by default;
+**Let agents wait for each other's jobs** from Configuration, off by default;
 `pinch load` reports it so agents hold a job back only when the user allows it.
 
 The engine prewarms a resident UI and forwards menu-bar clicks over stdin. The

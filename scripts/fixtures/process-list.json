@@ -33,7 +33,7 @@
         "log_path": null,
         "metrics": {
           "cpu_percent": 0,
-          "rss_bytes": 440401920
+          "memory_bytes": 440401920
         },
         "agent": {
           "harness": "codex",
@@ -71,7 +71,7 @@
         "log_path": null,
         "metrics": {
           "cpu_percent": 2.4,
-          "rss_bytes": 325058560
+          "memory_bytes": 325058560
         },
         "agent": {
           "harness": "codex",
@@ -109,7 +109,7 @@
         "log_path": null,
         "metrics": {
           "cpu_percent": 1.1,
-          "rss_bytes": 152043520
+          "memory_bytes": 152043520
         },
         "agent": null
       },
@@ -143,7 +143,7 @@
         "log_path": null,
         "metrics": {
           "cpu_percent": 0,
-          "rss_bytes": 188743680
+          "memory_bytes": 188743680
         },
         "agent": null
       },
@@ -177,7 +177,7 @@
         "log_path": null,
         "metrics": {
           "cpu_percent": 0,
-          "rss_bytes": 31457280
+          "memory_bytes": 31457280
         },
         "agent": null
       },
@@ -210,12 +210,12 @@
         "log_path": null,
         "metrics": {
           "cpu_percent": 312.0,
-          "rss_bytes": 5368709120
+          "memory_bytes": 5368709120
         },
         "job": true,
         "peak": {
           "cpu_percent": 398.0,
-          "rss_bytes": 6442450944
+          "memory_bytes": 6442450944
         },
         "ended_at_ms": null,
         "agent": {
