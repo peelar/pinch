@@ -24,6 +24,21 @@ Use `pinch` so every server is registered and no one starts a duplicate.
 - If a start fails because a port is taken, run `pinch ps`: it lists servers
   that were started outside pinch too ("foreign"). Don't kill things you
   didn't start without asking.
+
+## Heavy jobs
+
+Run end-to-end suites, full test runs and large builds as pinch jobs so other
+agents can see them.
+
+- Before starting one, run `pinch load`: machine CPU, RAM and memory pressure,
+  every running job with its usage and estimated time left, and what this
+  project's jobs peaked at last time.
+- If memory pressure is not normal or available RAM is below the job's last
+  peak, wait for a running job with `pinch wait <id>` and check again.
+- Start: `pinch ensure --job --harness codex --name e2e --wait -- pnpm test:e2e`.
+  An identical job already running in this checkout is joined, not repeated.
+- `pinch wait <id>` exits 0 when the job exits 0, 1 when it fails, and 124 on
+  `--timeout-secs`. Jobs keep running if your command times out.
 ```
 
 ## Make it stick (optional)

@@ -1,4 +1,5 @@
-//! `pinch`: the CLI agents use to start, find, inspect and stop dev servers.
+//! `pinch`: the CLI agents use to start, find, inspect and stop dev servers
+//! and heavy jobs such as test suites.
 
 mod setup;
 
@@ -8,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use pinch_client::{now_ms, request_autostart};
+use pinch_client::{now_ms, project_root, request_autostart};
 use pinch_proto::{
-    AgentMetadata, Decision, DecisionAnswer, Harness, Origin, ProcessInfo, Request, Response,
-    Spawn, Status,
+    AgentMetadata, Decision, DecisionAnswer, Harness, JobRun, MemoryPressure, Origin, ProcessInfo,
+    Request, Response, Spawn, Status, SystemMetrics,
 };
 
 #[derive(Parser)]
@@ -80,7 +81,10 @@ enum Command {
         owner: Option<String>,
         #[command(flatten)]
         attribution: Attribution,
-        /// Block until it is listening on a port.
+        /// Runs to completion, like a test suite, instead of serving a port.
+        #[arg(long)]
+        job: bool,
+        /// Block until it is listening on a port, or until a job finishes.
         #[arg(long)]
         wait: bool,
         #[arg(last = true, required = true)]
@@ -94,11 +98,17 @@ enum Command {
         owner: Option<String>,
         #[command(flatten)]
         attribution: Attribution,
+        /// Runs to completion, like a test suite, instead of serving a port.
+        #[arg(long)]
+        job: bool,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
     /// List managed and discovered processes.
     Ps,
+    /// Show how busy the computer is, which jobs are running, and what this
+    /// project's jobs cost last time.
+    Load,
     /// Show a process's logs.
     Logs {
         /// Name, id, or port.
@@ -115,11 +125,13 @@ enum Command {
     Stop { name: String },
     /// Stop and start again with the same command.
     Restart { name: String },
-    /// Block until a process is listening on a port.
+    /// Block until a server is listening on a port, or until a job finishes.
     Wait {
+        /// Name or id; use the id for another agent's process.
         name: String,
-        #[arg(long, default_value_t = 60)]
-        timeout_secs: u64,
+        /// Defaults to 60 for servers; jobs wait until they finish.
+        #[arg(long)]
+        timeout_secs: Option<u64>,
     },
     /// List decisions waiting for confirmation.
     Inbox,
@@ -157,6 +169,7 @@ fn spawn_request(
     name: String,
     owner: Option<String>,
     attribution: Attribution,
+    job: bool,
     command: Vec<String>,
 ) -> Result<Spawn> {
     Ok(Spawn {
@@ -165,17 +178,32 @@ fn spawn_request(
         command,
         cwd: std::env::current_dir()?.to_string_lossy().into_owned(),
         owner: owner.or_else(|| std::env::var("PINCH_OWNER").ok()),
+        job,
         env: std::env::vars().collect::<BTreeMap<_, _>>(),
     })
 }
 
-fn snapshot() -> Result<(Vec<ProcessInfo>, Vec<Decision>)> {
+struct Snapshot {
+    processes: Vec<ProcessInfo>,
+    decisions: Vec<Decision>,
+    system: SystemMetrics,
+    job_runs: Vec<JobRun>,
+}
+
+fn snapshot() -> Result<Snapshot> {
     match call(Request::Snapshot)? {
         Response::Snapshot {
             processes,
             decisions,
+            system,
+            job_runs,
             ..
-        } => Ok((processes, decisions)),
+        } => Ok(Snapshot {
+            processes,
+            decisions,
+            system,
+            job_runs,
+        }),
         other => bail!("unexpected reply: {other:?}"),
     }
 }
@@ -191,20 +219,36 @@ fn run() -> Result<()> {
             name,
             owner,
             attribution,
+            job,
             wait,
             command,
         } => {
-            let spawn = spawn_request(name, owner, attribution, command)?;
+            let spawn = spawn_request(name, owner, attribution, job, command)?;
             let Response::Ensured {
-                mut process,
+                process,
                 already_running,
             } = call(Request::Ensure(spawn))?
             else {
                 bail!("unexpected reply");
             };
-            if wait {
-                process = wait_for_port(&process.name, Duration::from_secs(60))?;
+            if wait && process.job {
+                if !json {
+                    let verb = if already_running {
+                        "already running, waiting for it"
+                    } else {
+                        "started, waiting for it to finish"
+                    };
+                    println!("{verb}: {}", describe(&process));
+                }
+                std::process::exit(report_wait(wait_for(&process.id.0, None)?, json));
             }
+            let process = if wait {
+                match wait_for(&process.id.0, None)? {
+                    Waited::Done(process) | Waited::StillRunning(process) => process,
+                }
+            } else {
+                process
+            };
             let status = if already_running {
                 "already_running"
             } else {
@@ -219,17 +263,22 @@ fn run() -> Result<()> {
                     "process": process,
                 }));
             } else {
-                let verb = if already_running {
-                    "already running — one is enough"
-                } else {
-                    "started"
+                let verb = match (already_running, process.job) {
+                    (true, true) => "already running — wait for it instead of starting another",
+                    (true, false) => "already running — one is enough",
+                    (false, _) => "started",
                 };
                 println!("{verb}: {}", describe(&process));
-                if !already_running && process.ports.is_empty() {
+                let cli = pinch_client::installation::cli_name();
+                if process.job {
                     println!(
-                        "  logs: {1} logs {0}   ·   wait for port: {1} wait {0}",
-                        process.name,
-                        pinch_client::installation::cli_name()
+                        "  logs: {cli} logs {0}   ·   wait for it to finish: {cli} wait {0}",
+                        process.id.0
+                    );
+                } else if !already_running && process.ports.is_empty() {
+                    println!(
+                        "  logs: {cli} logs {0}   ·   wait for port: {cli} wait {0}",
+                        process.name
                     );
                 }
             }
@@ -238,12 +287,14 @@ fn run() -> Result<()> {
             name,
             owner,
             attribution,
+            job,
             command,
         } => {
             let Response::Process { process } = call(Request::Run(spawn_request(
                 name,
                 owner,
                 attribution,
+                job,
                 command,
             )?))?
             else {
@@ -256,10 +307,13 @@ fn run() -> Result<()> {
             }
         }
         Command::Ps => {
-            let (processes, _) = snapshot()?;
+            let Snapshot {
+                processes, system, ..
+            } = snapshot()?;
             if json {
                 print_json(&processes);
             } else {
+                println!("{}\n", machine_line(&system));
                 for (origin, heading) in [
                     (Origin::Managed, "REGISTERED THROUGH PINCH"),
                     (Origin::Unmanaged, "DISCOVERED (READ ONLY)"),
@@ -290,6 +344,7 @@ fn run() -> Result<()> {
                 }
             }
         }
+        Command::Load => load(json)?,
         Command::Logs {
             name,
             tail,
@@ -317,15 +372,11 @@ fn run() -> Result<()> {
             }
         }
         Command::Wait { name, timeout_secs } => {
-            let process = wait_for_port(&name, Duration::from_secs(timeout_secs))?;
-            if json {
-                print_json(&process);
-            } else {
-                println!("ready: {}", describe(&process));
-            }
+            let waited = wait_for(&name, timeout_secs.map(Duration::from_secs))?;
+            std::process::exit(report_wait(waited, json));
         }
         Command::Inbox => {
-            let (_, decisions) = snapshot()?;
+            let decisions = snapshot()?.decisions;
             if json {
                 print_json(&decisions);
             } else if decisions.is_empty() {
@@ -368,32 +419,250 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-fn wait_for_port(name: &str, timeout: Duration) -> Result<ProcessInfo> {
-    let deadline = Instant::now() + timeout;
+/// Exit status when a job is still running at the timeout, as `timeout(1)` uses.
+const STILL_RUNNING: i32 = 124;
+
+enum Waited {
+    /// The server is listening, or the job has finished.
+    Done(ProcessInfo),
+    /// The job is still running at the timeout; waiting again is safe.
+    StillRunning(ProcessInfo),
+}
+
+/// The latest live match by name or id, else the latest match at all.
+fn find_process(processes: Vec<ProcessInfo>, target: &str) -> Option<ProcessInfo> {
+    let matches = |p: &ProcessInfo| p.name == target || p.id.0 == target;
+    let live = processes
+        .iter()
+        .rposition(|p| p.status.is_alive() && matches(p));
+    let index = live.or_else(|| processes.iter().rposition(matches))?;
+    processes.into_iter().nth(index)
+}
+
+/// Servers: until listening (60 seconds by default). Jobs: until they finish.
+fn wait_for(target: &str, timeout: Option<Duration>) -> Result<Waited> {
+    let mut process = find_process(snapshot()?.processes, target)
+        .with_context(|| format!("no process named '{target}'"))?;
+    // Follow this exact process even if another one takes the same name.
+    let id = process.id.0.clone();
+    let timeout = timeout.or((!process.job).then_some(Duration::from_secs(60)));
+    let deadline = timeout.map(|t| Instant::now() + t);
     loop {
-        let (processes, _) = snapshot()?;
-        let found = processes
-            .into_iter()
-            .rev()
-            .find(|p| p.name == name || p.id.0 == name);
-        match found {
-            Some(p) if matches!(p.status, Status::Exited { .. }) => {
-                bail!(
-                    "{} exited before listening; see `{} logs {}`",
-                    p.name,
-                    pinch_client::installation::cli_name(),
-                    p.name
-                )
-            }
-            Some(p) if !p.ports.is_empty() => return Ok(p),
-            None => bail!("no process named '{name}'"),
+        match (&process.status, process.job) {
+            (Status::Exited { .. }, true) => return Ok(Waited::Done(process)),
+            (Status::Exited { .. }, false) => bail!(
+                "{} exited before listening; see `{} logs {}`",
+                process.name,
+                pinch_client::installation::cli_name(),
+                process.id.0
+            ),
+            _ if !process.job && !process.ports.is_empty() => return Ok(Waited::Done(process)),
             _ => {}
         }
-        if Instant::now() >= deadline {
-            bail!("timed out waiting for '{name}' to listen on a port");
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            if process.job {
+                return Ok(Waited::StillRunning(process));
+            }
+            bail!("timed out waiting for '{target}' to listen on a port");
         }
         std::thread::sleep(Duration::from_millis(500));
+        process = find_process(snapshot()?.processes, &id)
+            .with_context(|| format!("'{target}' is no longer registered"))?;
     }
+}
+
+/// Print how a wait ended and return the exit status: 0 for a listening
+/// server or a job that exited 0, 124 while a job is still running, else 1.
+fn report_wait(waited: Waited, json: bool) -> i32 {
+    let cli = pinch_client::installation::cli_name();
+    let (process, status, message) = match waited {
+        Waited::StillRunning(p) => {
+            let message = format!(
+                "still running: {} (up {}); wait again with `{cli} wait {}`",
+                p.name,
+                duration(now_ms().saturating_sub(p.started_at_ms)),
+                p.id.0
+            );
+            (p, STILL_RUNNING, message)
+        }
+        Waited::Done(p) if !p.job => {
+            let message = format!("ready: {}", describe(&p));
+            (p, 0, message)
+        }
+        Waited::Done(p) => {
+            let took = p
+                .ended_at_ms
+                .map(|end| format!(" after {}", duration(end.saturating_sub(p.started_at_ms))))
+                .unwrap_or_default();
+            let logs = format!("see `{cli} logs {} --tail 200`", p.id.0);
+            let (status, message) = match p.status {
+                Status::Exited { code: Some(0) } => {
+                    (0, format!("finished: {} exit 0{took}", p.name))
+                }
+                Status::Exited { code: Some(code) } => {
+                    (1, format!("failed: {} exit {code}{took}; {logs}", p.name))
+                }
+                _ => (
+                    1,
+                    format!(
+                        "ended: {} without an exit code (stopped, killed, or finished while \
+                         Pinch restarted); {logs}",
+                        p.name
+                    ),
+                ),
+            };
+            (p, status, message)
+        }
+    };
+    if json {
+        print_json(&process);
+    } else if status == 0 {
+        println!("{message}");
+    } else {
+        eprintln!("{message}");
+    }
+    status
+}
+
+/// `pinch load`: what an agent needs to decide whether another heavy job fits.
+fn load(json: bool) -> Result<()> {
+    let mut snap = snapshot()?;
+    if snap.system.cpu_percent.is_none() {
+        // A freshly started engine needs two samples to measure CPU.
+        std::thread::sleep(Duration::from_millis(2500));
+        snap = snapshot()?;
+    }
+    // The engine records jobs outside a repository under their directory.
+    let project = std::env::current_dir()
+        .ok()
+        .map(|cwd| project_root(&cwd).unwrap_or(cwd))
+        .map(|p| p.to_string_lossy().into_owned());
+    let running: Vec<&ProcessInfo> = snap
+        .processes
+        .iter()
+        .filter(|p| p.job && p.status.is_alive())
+        .collect();
+    let mut past: Vec<&JobRun> = snap
+        .job_runs
+        .iter()
+        .filter(|r| project.as_ref() == Some(&r.project))
+        .collect();
+    past.sort_by(|a, b| a.name.cmp(&b.name));
+
+    if json {
+        print_json(&serde_json::json!({
+            "system": snap.system,
+            "running_jobs": running,
+            "project": project,
+            "job_runs": past,
+        }));
+        return Ok(());
+    }
+
+    println!("{}\n", machine_line(&snap.system));
+    println!("RUNNING JOBS (ALL AGENTS)");
+    if running.is_empty() {
+        println!("  none");
+    } else {
+        println!(
+            "  {:<11} {:<14} {:>5} {:>7} {:>9} {:>6} {:>7}  WHERE",
+            "ID", "NAME", "CPU", "MEM", "PEAK MEM", "UP", "LEFT"
+        );
+        for p in running {
+            let up_ms = now_ms().saturating_sub(p.started_at_ms);
+            let (cpu, mem) = p
+                .metrics
+                .map(|m| (format!("{:.0}%", m.cpu_percent), bytes(m.rss_bytes)))
+                .unwrap_or_else(|| ("-".into(), "-".into()));
+            let peak = p.peak.map_or("-".into(), |m| bytes(m.rss_bytes));
+            let left = snap
+                .job_runs
+                .iter()
+                .find(|r| Some(&r.project) == p.project.as_ref() && r.name == p.name)
+                .map_or("-".into(), |r| match r.duration_ms.checked_sub(up_ms) {
+                    Some(left) => format!("~{}", duration(left)),
+                    None => "overdue".into(),
+                });
+            let place = p
+                .project
+                .as_deref()
+                .or(p.repo.as_deref())
+                .and_then(|r| r.rsplit('/').next())
+                .unwrap_or("");
+            let mut place = match &p.branch {
+                Some(b) => format!("{place}@{b}"),
+                None => place.to_string(),
+            };
+            if let Some(agent) = &p.agent {
+                place.push_str(&format!(" · {}", agent.harness.label()));
+            }
+            println!(
+                "  {:<11} {:<14} {:>5} {:>7} {:>9} {:>6} {:>7}  {}",
+                p.id.0,
+                p.name,
+                cpu,
+                mem,
+                peak,
+                duration(up_ms),
+                left,
+                place
+            );
+        }
+    }
+    println!();
+    let project_name = project
+        .as_deref()
+        .and_then(|p| p.rsplit('/').next())
+        .unwrap_or("this directory");
+    println!("LAST RUNS IN {}", project_name.to_uppercase());
+    if past.is_empty() {
+        println!("  none recorded; jobs started with --job are measured while they run");
+    } else {
+        println!(
+            "  {:<14} {:>8} {:>9} {:>6} {:>7}  FINISHED",
+            "NAME", "PEAK CPU", "PEAK MEM", "TOOK", "RESULT"
+        );
+        for r in past {
+            println!(
+                "  {:<14} {:>8} {:>9} {:>6} {:>7}  {} ago",
+                r.name,
+                format!("{:.0}%", r.peak.cpu_percent),
+                bytes(r.peak.rss_bytes),
+                duration(r.duration_ms),
+                format!("exit {}", r.exit_code),
+                duration(now_ms().saturating_sub(r.finished_at_ms))
+            );
+        }
+    }
+    Ok(())
+}
+
+/// One line of whole-computer usage; CPU is 100% when every core is busy.
+fn machine_line(system: &SystemMetrics) -> String {
+    if system.memory_total_bytes == 0 {
+        return "machine: no reading yet".into();
+    }
+    let cpu = system
+        .cpu_percent
+        .map_or("-".into(), |c| format!("{c:.0}%"));
+    let mut line = format!(
+        "machine: CPU {cpu} · RAM {} available of {} · swap {}",
+        bytes(system.memory_available_bytes),
+        bytes(system.memory_total_bytes),
+        bytes(system.swap_used_bytes)
+    );
+    if let Some(pressure) = system.memory_pressure {
+        line.push_str(match pressure {
+            MemoryPressure::Normal => " · memory pressure normal",
+            MemoryPressure::Warning => " · memory pressure WARNING",
+            MemoryPressure::Critical => " · memory pressure CRITICAL",
+        });
+    }
+    let age = now_ms().saturating_sub(system.sampled_at_ms);
+    if age > 10_000 {
+        line.push_str(&format!(" (sampled {} ago)", duration(age)));
+    }
+    line
 }
 
 fn logs(name: &str, tail: usize, follow: bool, grep: Option<&str>) -> Result<()> {
@@ -412,12 +681,8 @@ fn logs(name: &str, tail: usize, follow: bool, grep: Option<&str>) -> Result<()>
         return Ok(());
     }
 
-    let (processes, _) = snapshot()?;
-    let path = processes
-        .iter()
-        .rev()
-        .find(|p| p.name == name || p.id.0 == name)
-        .and_then(|p| p.log_path.clone())
+    let path = find_process(snapshot()?.processes, name)
+        .and_then(|p| p.log_path)
         .context("process has no log file")?;
     let mut file = std::fs::File::open(path)?;
     let mut pos = file.seek(SeekFrom::End(0))?;
@@ -479,8 +744,8 @@ fn print_table(processes: &[ProcessInfo]) {
         return;
     }
     println!(
-        "{:<18} {:<8} {:<8} {:>5} {:>8} {:>7}  WHERE",
-        "NAME", "PORT", "STATUS", "CPU", "MEM", "UP"
+        "{:<18} {:<11} {:<8} {:<8} {:>5} {:>8} {:>7}  WHERE",
+        "NAME", "ID", "PORT", "STATUS", "CPU", "MEM", "UP"
     );
     for p in processes {
         let status = match (&p.origin, &p.status) {
@@ -495,7 +760,16 @@ fn print_table(processes: &[ProcessInfo]) {
             .metrics
             .map(|m| (format!("{:.0}%", m.cpu_percent), bytes(m.rss_bytes)))
             .unwrap_or_else(|| ("-".into(), "-".into()));
-        let port = p.ports.first().map_or("-".to_string(), |p| format!(":{p}"));
+        let port = match p.ports.first() {
+            Some(port) => format!(":{port}"),
+            None if p.job => "job".into(),
+            None => "-".into(),
+        };
+        let id = if p.origin == Origin::Managed {
+            p.id.0.as_str()
+        } else {
+            "-"
+        };
         let repo = p
             .repo
             .as_deref()
@@ -511,8 +785,8 @@ fn print_table(processes: &[ProcessInfo]) {
             "-".into()
         };
         println!(
-            "{:<18} {:<8} {:<8} {:>5} {:>8} {:>7}  {}",
-            p.name, port, status, cpu, mem, up, place
+            "{:<18} {:<11} {:<8} {:<8} {:>5} {:>8} {:>7}  {}",
+            p.name, id, port, status, cpu, mem, up, place
         );
         if p.origin == Origin::Unmanaged {
             println!(

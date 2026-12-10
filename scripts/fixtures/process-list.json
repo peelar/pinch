@@ -180,6 +180,49 @@
           "rss_bytes": 31457280
         },
         "agent": null
+      },
+      {
+        "id": "fixture-e2e",
+        "name": "e2e",
+        "kind": "pnpm",
+        "origin": "managed",
+        "recognized": false,
+        "status": {
+          "state": "running"
+        },
+        "command": [
+          "pnpm",
+          "test:e2e"
+        ],
+        "cwd": "/workspaces/storefront",
+        "executable": "/opt/homebrew/bin/pnpm",
+        "app_bundle": null,
+        "launcher_app": null,
+        "app": null,
+        "repo": "/workspaces/storefront",
+        "project": "/workspaces/storefront",
+        "branch": "main",
+        "owner": null,
+        "pid": 41006,
+        "ports": [],
+        "started_at_ms": 1799999760000,
+        "last_output_ms": 1799999990000,
+        "log_path": null,
+        "metrics": {
+          "cpu_percent": 312.0,
+          "rss_bytes": 5368709120
+        },
+        "job": true,
+        "peak": {
+          "cpu_percent": 398.0,
+          "rss_bytes": 6442450944
+        },
+        "ended_at_ms": null,
+        "agent": {
+          "harness": "codex",
+          "thread_id": null,
+          "agent_id": null
+        }
       }
     ],
     "decisions": [
@@ -324,7 +367,8 @@
   },
   "logs": {
     "docs": "> docs@1.0.0 dev\n> vite --port 3001\n\n  VITE ready in 180 ms\n  ➜  Local: http://localhost:3001/\n",
-    "web": "> storefront@1.0.0 dev\n> vite\n\n  VITE ready in 240 ms\n  ➜  Local: http://localhost:3000/\n"
+    "web": "> storefront@1.0.0 dev\n> vite\n\n  VITE ready in 240 ms\n  ➜  Local: http://localhost:3000/\n",
+    "e2e": "> storefront@1.0.0 test:e2e\n> playwright test\n\nRunning 148 tests using 4 workers\n  ✓  1 checkout.spec.ts:12 › pays with card (8.1s)\n"
   },
-  "protocol_version": 9
+  "protocol_version": 10
 }

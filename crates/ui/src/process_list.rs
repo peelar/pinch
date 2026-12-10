@@ -115,6 +115,7 @@ mod tests {
             launcher_app: None,
             app: None,
             repo: None,
+            project: None,
             branch: None,
             owner: None,
             pid: None,
@@ -126,6 +127,9 @@ mod tests {
                 cpu_percent: cpu,
                 rss_bytes: ram,
             }),
+            job: false,
+            peak: None,
+            ended_at_ms: None,
         }
     }
 

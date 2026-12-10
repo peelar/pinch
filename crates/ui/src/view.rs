@@ -95,6 +95,7 @@ fn fetch_engine() -> Snapshot {
             notifications,
             updates,
             apps,
+            ..
         }) => Snapshot {
             loading: false,
             system,
@@ -754,6 +755,9 @@ impl Popover {
             ));
             (Dot::Filled(theme.stale), theme.stale)
         } else if managed {
+            if p.job {
+                subtitle.push("job".into());
+            }
             subtitle.push(p.kind.label().to_string());
             subtitle.push(format!(
                 "up {}",

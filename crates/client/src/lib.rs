@@ -39,6 +39,35 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// The main checkout `start` belongs to, shared by all of its worktrees: the
+/// parent of git's common directory. Outside a repository there is none.
+pub fn project_root(start: &Path) -> Option<PathBuf> {
+    for dir in start.ancestors() {
+        let git = dir.join(".git");
+        if git.is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        if !git.is_file() {
+            continue;
+        }
+        // A worktree's `.git` file names its git directory, whose `commondir`
+        // points at the main checkout's `.git`. Submodules have no `commondir`.
+        let common = std::fs::read_to_string(&git)
+            .ok()
+            .and_then(|s| s.trim().strip_prefix("gitdir:").map(|p| dir.join(p.trim())))
+            .and_then(|git_dir| {
+                let common = std::fs::read_to_string(git_dir.join("commondir")).ok()?;
+                std::fs::canonicalize(git_dir.join(common.trim())).ok()
+            });
+        return Some(
+            common
+                .and_then(|c| c.parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| dir.to_path_buf()),
+        );
+    }
+    None
+}
+
 /// A sibling executable of the running one (`pinchd` next to `pinch`, both
 /// inside `Pinch.app/Contents/MacOS` once bundled).
 pub fn sibling_exe(name: &str) -> Result<PathBuf> {
@@ -118,4 +147,33 @@ fn start_engine(exe: &Path) -> Result<()> {
     }
     cmd.spawn().context("failed to launch pinchd")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worktrees_share_the_main_checkout_as_project() {
+        let root = std::env::temp_dir().join(format!("pinch-project-{}", std::process::id()));
+        let main = root.join("main");
+        let worktree = root.join("worktrees/feature");
+        std::fs::create_dir_all(main.join(".git/worktrees/feature")).unwrap();
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::write(main.join(".git/worktrees/feature/commondir"), "../..\n").unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                main.join(".git/worktrees/feature").display()
+            ),
+        )
+        .unwrap();
+        let main = std::fs::canonicalize(&main).unwrap();
+
+        assert_eq!(project_root(&main.join("src")), Some(main.clone()));
+        assert_eq!(project_root(&worktree.join("src")), Some(main));
+        assert_eq!(project_root(Path::new("/")), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

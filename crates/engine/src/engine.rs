@@ -16,9 +16,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use pinch_client::{home, logs_dir, now_ms};
+use pinch_client::{home, logs_dir, now_ms, project_root};
 use pinch_proto::{
-    AppUsage, Close, Decision, DecisionAnswer, Metrics, Origin, ProcessId, ProcessInfo,
+    AppUsage, Close, Decision, DecisionAnswer, JobRun, Metrics, Origin, ProcessId, ProcessInfo,
     ProcessKind, Spawn, Status, SystemMetrics,
 };
 use serde::{Deserialize, Serialize};
@@ -82,6 +82,7 @@ struct Inner {
     recognized_path: PathBuf,
     system_metrics: SystemMetrics,
     apps: Vec<AppUsage>,
+    job_runs: Vec<JobRun>,
     counter: u64,
     last_decisions: Vec<String>,
     last_activity_saved_ms: u64,
@@ -191,6 +192,10 @@ impl Engine {
             recognized_path,
             system_metrics: refresh_system_metrics(&mut sampler),
             apps: Vec::new(),
+            job_runs: fs::read(job_runs_path())
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default(),
             counter: 0,
             last_activity_saved_ms: now,
         };
@@ -266,6 +271,7 @@ impl Engine {
         Vec<Decision>,
         SystemMetrics,
         Vec<AppUsage>,
+        Vec<JobRun>,
     ) {
         let inner = self.lock();
         let mut processes: Vec<ProcessInfo> =
@@ -279,6 +285,7 @@ impl Engine {
             inner.decisions.clone(),
             inner.system_metrics,
             inner.apps.clone(),
+            inner.job_runs.clone(),
         )
     }
 
@@ -432,6 +439,7 @@ impl Engine {
                 command: entry.info.command.clone(),
                 cwd: entry.info.cwd.clone(),
                 owner: entry.info.owner.clone(),
+                job: entry.info.job,
                 env: entry.env.clone(),
             };
             (
@@ -585,6 +593,7 @@ impl Engine {
             launcher_app: None,
             app: None,
             repo: repo.map(|r| r.to_string_lossy().into_owned()),
+            project: project_root(Path::new(&spawn.cwd)).map(|r| r.to_string_lossy().into_owned()),
             branch,
             owner: spawn.owner.clone(),
             pid: Some(pid),
@@ -593,6 +602,9 @@ impl Engine {
             last_output_ms: None,
             log_path: Some(log_path.to_string_lossy().into_owned()),
             metrics: None,
+            job: spawn.job,
+            peak: None,
+            ended_at_ms: None,
         };
         inner.entries.push(Entry {
             info: info.clone(),
@@ -616,12 +628,20 @@ impl Engine {
 
     fn mark_exited(&self, id: &ProcessId, code: Option<i32>) {
         let mut inner = self.lock();
+        let now = now_ms();
+        let mut finished_job = None;
         if let Some(entry) = inner.entries.iter_mut().find(|e| &e.info.id == id)
             && entry.info.status.is_alive()
         {
             entry.info.status = Status::Exited { code };
             entry.info.metrics = None;
             entry.info.ports.clear();
+            entry.info.ended_at_ms = Some(now);
+            finished_job = completed_run(&entry.info, code, now);
+        }
+        if let Some(run) = finished_job {
+            record_job_run(&mut inner.job_runs, run);
+            save_job_runs(&inner.job_runs);
         }
         drop_decisions_for(&mut inner, id);
         sync_attention(&self.hooks, &mut inner);
@@ -709,6 +729,12 @@ impl Engine {
                 cpu_percent: cpu,
                 rss_bytes: rss,
             });
+            let peak = entry.info.peak.get_or_insert(Metrics {
+                cpu_percent: 0.0,
+                rss_bytes: 0,
+            });
+            peak.cpu_percent = peak.cpu_percent.max(cpu);
+            peak.rss_bytes = peak.rss_bytes.max(rss);
             entry.info.ports = ports;
             entry.info.last_output_ms = entry
                 .info
@@ -880,6 +906,7 @@ impl Engine {
                 launcher_app,
                 app,
                 repo: repo.map(|r| r.to_string_lossy().into_owned()),
+                project: None,
                 branch,
                 owner: None,
                 pid: Some(pid),
@@ -891,6 +918,9 @@ impl Engine {
                     cpu_percent: cpu,
                     rss_bytes: rss,
                 }),
+                job: false,
+                peak: None,
+                ended_at_ms: None,
             });
         }
         unmanaged.sort_by(|a, b| a.ports.cmp(&b.ports));
@@ -951,6 +981,47 @@ fn save(inner: &Inner) {
             .cloned();
     }
     if let Ok(bytes) = serde_json::to_vec_pretty(&entries)
+        && fs::write(&tmp, bytes).is_ok()
+    {
+        let _ = fs::rename(&tmp, &path);
+    }
+}
+
+fn job_runs_path() -> PathBuf {
+    home().join("job-runs.json")
+}
+
+/// How many projects' job runs to remember.
+const MAX_JOB_RUNS: usize = 200;
+
+/// A job that exited on its own, with at least one usage sample.
+fn completed_run(info: &ProcessInfo, code: Option<i32>, now: u64) -> Option<JobRun> {
+    if !info.job {
+        return None;
+    }
+    Some(JobRun {
+        project: info.project.clone().unwrap_or_else(|| info.cwd.clone()),
+        name: info.name.clone(),
+        command: info.command.clone(),
+        peak: info.peak?,
+        duration_ms: now.saturating_sub(info.started_at_ms),
+        exit_code: code?,
+        finished_at_ms: now,
+    })
+}
+
+/// Keep only the latest run per project and job name.
+fn record_job_run(runs: &mut Vec<JobRun>, run: JobRun) {
+    runs.retain(|r| r.project != run.project || r.name != run.name);
+    runs.push(run);
+    let excess = runs.len().saturating_sub(MAX_JOB_RUNS);
+    runs.drain(..excess);
+}
+
+fn save_job_runs(runs: &[JobRun]) {
+    let path = job_runs_path();
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(bytes) = serde_json::to_vec_pretty(runs)
         && fs::write(&tmp, bytes).is_ok()
     {
         let _ = fs::rename(&tmp, &path);
@@ -1267,6 +1338,7 @@ mod identity_tests {
                 recognized_path: PathBuf::new(),
                 system_metrics: SystemMetrics::default(),
                 apps: Vec::new(),
+                job_runs: Vec::new(),
                 counter: 0,
                 last_decisions: Vec::new(),
                 last_activity_saved_ms: 0,
@@ -1366,6 +1438,7 @@ mod identity_tests {
                 recognized_path,
                 system_metrics: SystemMetrics::default(),
                 apps: Vec::new(),
+                job_runs: Vec::new(),
                 counter: 0,
                 last_decisions: Vec::new(),
                 last_activity_saved_ms: 0,
@@ -1381,6 +1454,48 @@ mod identity_tests {
             },
             hooks: Hooks::default(),
         }
+    }
+
+    #[test]
+    fn only_jobs_that_finish_on_their_own_are_remembered() {
+        let mut job = discovered(1, "/bin/sh", "", Some("/repos/web"));
+        job.origin = Origin::Managed;
+        job.name = "e2e".into();
+        job.project = Some("/repos/web".into());
+        job.peak = Some(Metrics {
+            cpu_percent: 400.0,
+            rss_bytes: 8 << 30,
+        });
+        let mut server = job.clone();
+        server.job = false;
+        job.job = true;
+
+        assert!(completed_run(&server, Some(0), 61_000).is_none());
+        assert!(
+            completed_run(&job, None, 61_000).is_none(),
+            "stopped or killed"
+        );
+        let run = completed_run(&job, Some(1), 61_000).unwrap();
+        assert_eq!((run.exit_code, run.duration_ms), (1, 60_000));
+        assert_eq!(run.project, "/repos/web");
+
+        let mut runs = Vec::new();
+        record_job_run(&mut runs, run.clone());
+        let mut other = run.clone();
+        other.project = "/repos/api".into();
+        record_job_run(&mut runs, other);
+        let mut rerun = run;
+        rerun.exit_code = 0;
+        record_job_run(&mut runs, rerun);
+        assert_eq!(runs.len(), 2, "one run per project and name");
+        assert_eq!(runs[1].project, "/repos/web");
+        assert_eq!(runs[1].exit_code, 0);
+
+        job.peak = None;
+        assert!(
+            completed_run(&job, Some(0), 61_000).is_none(),
+            "never sampled"
+        );
     }
 
     #[test]

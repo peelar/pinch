@@ -24,7 +24,7 @@ pub fn run(yes: bool) -> Result<()> {
     } else {
         let names: Vec<_> = found.iter().map(|h| h.name).collect();
         println!("Hi! pinch found: {}.", names.join(", "));
-        println!("The pinch skill teaches agents to start servers through pinch.\n");
+        println!("The pinch skill teaches agents to start servers and heavy jobs through pinch.\n");
         for h in &found {
             let verb = if h.installed { "Update" } else { "Install" };
             if yes || ask(&format!("{verb} the pinch skill for {}?", h.name)) {

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped on any breaking change to [`Request`] or [`Response`]; clients and
 /// the engine refuse to talk across versions.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// Stable id of a managed process, assigned by the engine.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -244,6 +244,9 @@ pub struct ProcessInfo {
     pub app: Option<String>,
     /// Repository root the process belongs to; the scope of `ensure`.
     pub repo: Option<String>,
+    /// Main checkout shared by all worktrees of `repo`.
+    #[serde(default)]
+    pub project: Option<String>,
     pub branch: Option<String>,
     pub owner: Option<String>,
     pub pid: Option<u32>,
@@ -253,6 +256,28 @@ pub struct ProcessInfo {
     pub last_output_ms: Option<u64>,
     pub log_path: Option<String>,
     pub metrics: Option<Metrics>,
+    /// Runs to completion, such as a test suite, instead of serving a port.
+    #[serde(default)]
+    pub job: bool,
+    /// Highest CPU and memory seen in each sample while it ran.
+    #[serde(default)]
+    pub peak: Option<Metrics>,
+    /// When the engine saw it exit on its own.
+    #[serde(default)]
+    pub ended_at_ms: Option<u64>,
+}
+
+/// The latest completed run of a job in one project, kept so agents can
+/// estimate what another run will cost.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobRun {
+    pub project: String,
+    pub name: String,
+    pub command: Vec<String>,
+    pub peak: Metrics,
+    pub duration_ms: u64,
+    pub exit_code: i32,
+    pub finished_at_ms: u64,
 }
 
 /// Summed over the whole process tree (e.g. pnpm → node).
@@ -387,6 +412,9 @@ pub struct Spawn {
     pub command: Vec<String>,
     pub cwd: String,
     pub owner: Option<String>,
+    /// Runs to completion instead of serving a port.
+    #[serde(default)]
+    pub job: bool,
     /// The caller's environment: the engine runs under launchd or a bare
     /// shell, so it can't rely on its own PATH.
     #[serde(default)]
@@ -472,6 +500,8 @@ pub enum Response {
         /// Heaviest apps on the whole computer, by CPU and by memory.
         #[serde(default)]
         apps: Vec<AppUsage>,
+        #[serde(default)]
+        job_runs: Vec<JobRun>,
     },
     Logs {
         text: String,
@@ -549,6 +579,8 @@ mod tests {
         });
         let mut process: ProcessInfo = serde_json::from_value(legacy).unwrap();
         assert!(process.agent.is_none());
+        assert!(!process.job && process.peak.is_none() && process.project.is_none());
+        assert!(process.ended_at_ms.is_none());
         assert!(process.group().label().starts_with("Unattributed"));
         process.agent = Some(AgentMetadata {
             harness: Harness::Codex,
@@ -595,6 +627,7 @@ mod tests {
             notifications: NotificationStatus::Enabled,
             updates: UpdateStatus::default(),
             apps: vec![],
+            job_runs: vec![],
             system: SystemMetrics {
                 cpu_percent: Some(42.0),
                 memory_used_bytes: 12_000,
@@ -630,6 +663,7 @@ mod tests {
             command: vec!["pnpm".into(), "dev".into()],
             cwd: "/tmp".into(),
             owner: None,
+            job: false,
             env: BTreeMap::new(),
         });
         let json = serde_json::to_string(&request).unwrap();

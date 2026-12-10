@@ -60,10 +60,10 @@ python3 scripts/fixture.py
 ```
 
 Use a bundle built from this checkout so its UI and fixture protocol match.
-The default scene lists Servers (two agent workspaces, one with a stale server,
-and two servers started outside Pinch, one recognized) and Apps (heavy apps,
-an agent's automated Chrome beside the user's own, and Raycast with the server
-it runs). Hover rows, open logs or Configuration, and try recognize,
+The default scene lists Servers (two agent workspaces, one with a running test
+job and one with a stale server, and two servers started outside Pinch, one
+recognized) and Apps (heavy apps, an agent's automated Chrome beside the user's
+own, and Raycast with the server it runs). Hover rows, open logs or Configuration, and try recognize,
 undo, Stop, Stop stale, and Close.
 Actions change the sample data; restarting the command resets it.
 
