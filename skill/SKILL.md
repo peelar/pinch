@@ -34,8 +34,8 @@ full test runs and large builds as pinch jobs so everyone can see them.
 
 1. Check first: `pinch load` (or `--json`). It shows machine CPU, RAM and
    memory pressure, every running job from any agent or worktree with its
-   usage and estimated time left, and what this project's jobs peaked at last
-   time.
+   usage and estimated time left, and what this project's jobs peaked at in
+   their last successful run.
 2. Decide. If memory pressure is not normal, or available RAM is below the
    job's last peak memory, wait for the running job that uses the most:
    `pinch wait <id>`. Then check again.

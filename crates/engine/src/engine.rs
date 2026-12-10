@@ -1010,9 +1010,15 @@ fn completed_run(info: &ProcessInfo, code: Option<i32>, now: u64) -> Option<JobR
     })
 }
 
-/// Keep only the latest run per project and job name.
+/// Keep one run per project and job name: the latest that exited 0, or the
+/// latest failure while none has. A failure can stop early, so it would
+/// understate what the next run costs.
 fn record_job_run(runs: &mut Vec<JobRun>, run: JobRun) {
-    runs.retain(|r| r.project != run.project || r.name != run.name);
+    let same = |r: &JobRun| r.project == run.project && r.name == run.name;
+    if run.exit_code != 0 && runs.iter().any(|r| same(r) && r.exit_code == 0) {
+        return;
+    }
+    runs.retain(|r| !same(r));
     runs.push(run);
     let excess = runs.len().saturating_sub(MAX_JOB_RUNS);
     runs.drain(..excess);
@@ -1484,12 +1490,17 @@ mod identity_tests {
         let mut other = run.clone();
         other.project = "/repos/api".into();
         record_job_run(&mut runs, other);
-        let mut rerun = run;
+        let mut rerun = run.clone();
         rerun.exit_code = 0;
         record_job_run(&mut runs, rerun);
         assert_eq!(runs.len(), 2, "one run per project and name");
         assert_eq!(runs[1].project, "/repos/web");
-        assert_eq!(runs[1].exit_code, 0);
+        assert_eq!(runs[1].exit_code, 0, "a success replaces a failure");
+        let mut fast_failure = run;
+        fast_failure.duration_ms = 5_000;
+        record_job_run(&mut runs, fast_failure);
+        assert_eq!(runs[1].exit_code, 0, "a failure never replaces a success");
+        assert_eq!(runs[1].duration_ms, 60_000);
 
         job.peak = None;
         assert!(

@@ -107,7 +107,7 @@ enum Command {
     /// List managed and discovered processes.
     Ps,
     /// Show how busy the computer is, which jobs are running, and what this
-    /// project's jobs cost last time.
+    /// project's jobs cost in their last successful run.
     Load,
     /// Show a process's logs.
     Logs {

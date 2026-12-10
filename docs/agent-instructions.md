@@ -32,7 +32,7 @@ agents can see them.
 
 - Before starting one, run `pinch load`: machine CPU, RAM and memory pressure,
   every running job with its usage and estimated time left, and what this
-  project's jobs peaked at last time.
+  project's jobs peaked at in their last successful run.
 - If memory pressure is not normal or available RAM is below the job's last
   peak, wait for a running job with `pinch wait <id>` and check again.
 - Start: `pinch ensure --job --harness codex --name e2e --wait -- pnpm test:e2e`.
