@@ -646,8 +646,8 @@ fn load(json: bool) -> Result<()> {
 /// What the user allows, phrased for the agent reading `pinch load`.
 fn waiting_line(settings: Settings) -> &'static str {
     if settings.agents_wait_for_jobs {
-        "waiting: allowed. If memory pressure is not normal or available RAM is below \
-         the job's last peak, wait for a running job with `pinch wait <id>` first."
+        "waiting: allowed. If pressure isn't normal or RAM is below the last peak, \
+         `pinch wait <id>` first."
     } else {
         "waiting: off. Start your job when you need it; don't hold it back for other jobs."
     }
