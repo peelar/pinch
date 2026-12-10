@@ -12,7 +12,7 @@ use clap::{Args, Parser, Subcommand};
 use pinch_client::{now_ms, project_root, request_autostart};
 use pinch_proto::{
     AgentMetadata, Decision, DecisionAnswer, Harness, JobRun, MemoryPressure, Origin, ProcessInfo,
-    Request, Response, Spawn, Status, SystemMetrics,
+    Request, Response, Settings, Spawn, Status, SystemMetrics,
 };
 
 #[derive(Parser)]
@@ -106,8 +106,9 @@ enum Command {
     },
     /// List managed and discovered processes.
     Ps,
-    /// Show how busy the computer is, which jobs are running, and what this
-    /// project's jobs cost in their last successful run.
+    /// Show how busy the computer is, which jobs are running, what this
+    /// project's jobs cost in their last successful run, and whether the user
+    /// lets agents wait for other agents' jobs.
     Load,
     /// Show a process's logs.
     Logs {
@@ -188,6 +189,7 @@ struct Snapshot {
     decisions: Vec<Decision>,
     system: SystemMetrics,
     job_runs: Vec<JobRun>,
+    settings: Settings,
 }
 
 fn snapshot() -> Result<Snapshot> {
@@ -197,12 +199,14 @@ fn snapshot() -> Result<Snapshot> {
             decisions,
             system,
             job_runs,
+            settings,
             ..
         } => Ok(Snapshot {
             processes,
             decisions,
             system,
             job_runs,
+            settings,
         }),
         other => bail!("unexpected reply: {other:?}"),
     }
@@ -551,6 +555,7 @@ fn load(json: bool) -> Result<()> {
 
     if json {
         print_json(&serde_json::json!({
+            "agents_wait_for_jobs": snap.settings.agents_wait_for_jobs,
             "system": snap.system,
             "running_jobs": running,
             "project": project,
@@ -559,7 +564,8 @@ fn load(json: bool) -> Result<()> {
         return Ok(());
     }
 
-    println!("{}\n", machine_line(&snap.system));
+    println!("{}", machine_line(&snap.system));
+    println!("{}\n", waiting_line(snap.settings));
     println!("RUNNING JOBS (ALL AGENTS)");
     if running.is_empty() {
         println!("  none");
@@ -635,6 +641,16 @@ fn load(json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What the user allows, phrased for the agent reading `pinch load`.
+fn waiting_line(settings: Settings) -> &'static str {
+    if settings.agents_wait_for_jobs {
+        "waiting: allowed. If memory pressure is not normal or available RAM is below \
+         the job's last peak, wait for a running job with `pinch wait <id>` first."
+    } else {
+        "waiting: off. Start your job when you need it; don't hold it back for other jobs."
+    }
 }
 
 /// One line of whole-computer usage; CPU is 100% when every core is busy.

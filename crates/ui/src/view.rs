@@ -15,7 +15,7 @@ use pinch_proto::{
 use crate::process_list::ProcessList;
 use crate::resources::{self, Measure};
 use crate::theme::Theme;
-use pinch_proto::{AppUsage, Close, NotificationStatus, SystemMetrics};
+use pinch_proto::{AppUsage, Close, NotificationStatus, Settings, SystemMetrics};
 
 pub const WIDTH: f32 = 400.0;
 const LOG_HEIGHT: f32 = 520.0;
@@ -30,6 +30,7 @@ pub struct Snapshot {
     pub processes: Vec<ProcessInfo>,
     pub decisions: Vec<Decision>,
     pub apps: Vec<AppUsage>,
+    pub settings: Settings,
     pub error: Option<String>,
     /// Offer to install the pinch skill into detected agent harnesses.
     pub onboarding: bool,
@@ -95,6 +96,7 @@ fn fetch_engine() -> Snapshot {
             notifications,
             updates,
             apps,
+            settings,
             ..
         }) => Snapshot {
             loading: false,
@@ -104,6 +106,7 @@ fn fetch_engine() -> Snapshot {
             processes,
             decisions,
             apps,
+            settings,
             error: None,
             onboarding: false,
         },
@@ -260,7 +263,7 @@ fn usage_height(snapshot: &Snapshot) -> f32 {
     (52.0 + 48.0 + rows * 50.0 + 40.0 + 12.0).clamp(240.0, 640.0)
 }
 
-const CONFIGURATION_HEIGHT: f32 = 280.0;
+const CONFIGURATION_HEIGHT: f32 = 400.0;
 
 enum Screen {
     List,
@@ -1221,6 +1224,53 @@ impl Popover {
 
     fn configuration(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let updates = &self.snapshot.updates;
+        let settings = self.snapshot.settings;
+        let check_updates = updates.enabled.then(|| {
+            button(
+                "configuration-check-updates",
+                "Check for Updates…",
+                false,
+                theme,
+            )
+            .when(
+                updates.can_check || updates.available_version.is_some(),
+                |button| {
+                    button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.check_for_updates(window, cx)
+                    }))
+                },
+            )
+            .when(
+                !updates.can_check && updates.available_version.is_none(),
+                |button| button.opacity(0.4),
+            )
+            .into_any_element()
+        });
+        let automatic_updates = toggle("automatic-update-checks", updates.automatic_checks, theme)
+            .when(updates.enabled, |toggle| {
+                toggle
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        let enabled = !this.snapshot.updates.automatic_checks;
+                        if this.send_setting(&Request::SetAutomaticUpdateChecks { enabled }) {
+                            this.snapshot.updates.automatic_checks = enabled;
+                        }
+                        cx.notify();
+                    }))
+            })
+            .when(!updates.enabled, |toggle| toggle.opacity(0.4));
+        let agents_wait = toggle("agents-wait-for-jobs", settings.agents_wait_for_jobs, theme)
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                let settings = Settings {
+                    agents_wait_for_jobs: !this.snapshot.settings.agents_wait_for_jobs,
+                };
+                if this.send_setting(&Request::SetSettings { settings }) {
+                    this.snapshot.settings = settings;
+                }
+                cx.notify();
+            }));
+
         div().flex().flex_col().flex_1().min_h_0()
             .child(div().px_3().pt_3().pb_2()
                 .child(div().id("configuration-back").flex().items_center().gap_2()
@@ -1228,42 +1278,37 @@ impl Popover {
                     .child(div().text_color(theme.muted).child("‹"))
                     .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child("Configuration"))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.back(window, cx)))))
-            .child(div().px_4().py_3().flex().flex_col().gap_3()
-                .child(div().flex().flex_col().gap_1()
-                .child(div().flex().items_center().justify_between()
-                    .child(div().text_size(px(13.0)).child("Automatic updates"))
-                    .child(div().id("automatic-update-checks")
-                        .w(px(34.0)).h(px(20.0)).rounded_full().px(px(3.0))
-                        .flex().items_center()
-                        .bg(if updates.automatic_checks { theme.accent } else { theme.border })
-                        .when(updates.automatic_checks, |s| s.justify_end())
-                        .child(div().size(px(14.0)).rounded_full().bg(theme.text))
-                        .when(updates.enabled, |toggle| toggle.cursor_pointer().on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                let enabled = !this.snapshot.updates.automatic_checks;
-                                match request(&Request::SetAutomaticUpdateChecks { enabled }) {
-                                    Ok(Response::Ok) => this.snapshot.updates.automatic_checks = enabled,
-                                    Ok(Response::Error { message }) => this.snapshot.error = Some(message),
-                                    Err(error) => this.snapshot.error = Some(error.to_string()),
-                                    _ => {},
-                                }
-                                cx.notify();
-                            })))
-                        .when(!updates.enabled, |toggle| toggle.opacity(0.4))))
-                .child(div().text_size(px(12.0)).text_color(theme.faint)
-                    .child(if updates.enabled {
+            .child(div().px_4().py_2().flex().flex_col().gap_3()
+                .child(settings_section("Updates", check_updates, theme).child(setting_row(
+                    "Automatic updates",
+                    if updates.enabled {
                         "Check for new versions automatically. Installing an update always asks for approval."
                     } else {
                         "Updates are unavailable in this build."
-                    })))
-                .when(updates.enabled, |body| body.child(
-                    div().flex().child(button("configuration-check-updates", "Check for Updates…", false, theme)
-                        .when(updates.can_check || updates.available_version.is_some(), |button| button.on_click(
-                            cx.listener(|this, _: &ClickEvent, window, cx| this.check_for_updates(window, cx))))
-                        .when(!updates.can_check && updates.available_version.is_none(), |button| button.opacity(0.4)))))
+                    },
+                    automatic_updates,
+                    theme,
+                )))
+                .child(settings_section("Agents", None, theme).child(setting_row(
+                    "Wait for each other's heavy jobs",
+                    "Agents may hold back an end-to-end suite or build until other agents' jobs finish. Off, they start jobs right away.",
+                    agents_wait,
+                    theme,
+                )))
                 .when_some(self.snapshot.error.clone(), |body, error| body.child(
                     div().text_size(px(12.0)).text_color(theme.danger).child(error))))
             .into_any_element()
+    }
+
+    /// Send a Configuration change; on failure, show why and report false.
+    fn send_setting(&mut self, change: &Request) -> bool {
+        match request(change) {
+            Ok(Response::Ok) => return true,
+            Ok(Response::Error { message }) => self.snapshot.error = Some(message),
+            Err(error) => self.snapshot.error = Some(error.to_string()),
+            _ => {}
+        }
+        false
     }
 
     /// Whole-computer usage by app: what to look at when the meters are red.
@@ -2018,6 +2063,76 @@ fn button(
         .cursor_pointer()
         .hover(|s| s.opacity(0.8))
         .child(label)
+}
+
+/// A bordered group of settings with its title and an optional action.
+fn settings_section(title: &'static str, action: Option<AnyElement>, theme: Theme) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded_lg()
+        .border_1()
+        .border_color(theme.border)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .min_h(px(24.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .children(action),
+        )
+}
+
+/// A label and its explanation on the left, the control on the right.
+fn setting_row(
+    label: &'static str,
+    description: &'static str,
+    control: impl IntoElement,
+    theme: Theme,
+) -> gpui::Div {
+    div()
+        .flex()
+        .items_start()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .flex_1()
+                .min_w_0()
+                .child(div().text_size(px(13.0)).child(label))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.faint)
+                        .child(description),
+                ),
+        )
+        .child(div().flex_none().pt(px(1.0)).child(control))
+}
+
+fn toggle(id: &'static str, on: bool, theme: Theme) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .w(px(34.0))
+        .h(px(20.0))
+        .rounded_full()
+        .px(px(3.0))
+        .flex()
+        .items_center()
+        .bg(if on { theme.accent } else { theme.border })
+        .when(on, |s| s.justify_end())
+        .child(div().size(px(14.0)).rounded_full().bg(theme.text))
 }
 
 fn fetch_logs(name: &str) -> Option<String> {

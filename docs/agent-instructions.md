@@ -31,10 +31,13 @@ Run end-to-end suites, full test runs and large builds as pinch jobs so other
 agents can see them.
 
 - Before starting one, run `pinch load`: machine CPU, RAM and memory pressure,
-  every running job with its usage and estimated time left, and what this
-  project's jobs peaked at in their last successful run.
-- If memory pressure is not normal or available RAM is below the job's last
-  peak, wait for a running job with `pinch wait <id>` and check again.
+  every running job with its usage and estimated time left, what this
+  project's jobs peaked at in their last successful run, and whether the user
+  lets agents wait for each other.
+- Only wait when `pinch load` says waiting is allowed. Then, if memory pressure
+  is not normal or available RAM is below the job's last peak, wait for a
+  running job with `pinch wait <id>` and check again. When waiting is off,
+  start the job right away.
 - Start: `pinch ensure --job --harness codex --name e2e --wait -- pnpm test:e2e`.
   An identical job already running in this checkout is joined, not repeated.
 - `pinch wait <id>` exits 0 when the job exits 0, 1 when it fails, and 124 on

@@ -118,6 +118,8 @@ class Fixture:
             apps.remove(match[0])
         elif kind == "set_automatic_update_checks":
             self.snapshot["updates"]["automatic_checks"] = request["enabled"]
+        elif kind == "set_settings":
+            self.snapshot["settings"] = request["settings"]
         elif kind not in ("shutdown", "check_for_updates"):
             return {"type": "error", "message": f"Fixture engine does not implement {kind}."}
         return {"type": "ok"}

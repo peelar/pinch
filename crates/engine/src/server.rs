@@ -93,7 +93,7 @@ fn dispatch(
                 process: engine.run(spawn)?,
             },
             Request::Snapshot => {
-                let (processes, decisions, system, apps, job_runs) = engine.snapshot();
+                let (processes, decisions, system, apps, job_runs, settings) = engine.snapshot();
                 Response::Snapshot {
                     processes,
                     decisions,
@@ -102,6 +102,7 @@ fn dispatch(
                     updates: (updates.status)(),
                     apps,
                     job_runs,
+                    settings,
                 }
             }
             Request::CheckForUpdates => {
@@ -110,6 +111,10 @@ fn dispatch(
             }
             Request::SetAutomaticUpdateChecks { enabled } => {
                 (updates.set_automatic_checks)(enabled)?;
+                Response::Ok
+            }
+            Request::SetSettings { settings } => {
+                engine.set_settings(settings)?;
                 Response::Ok
             }
             Request::Stop { name } => Response::Process {

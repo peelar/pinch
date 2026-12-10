@@ -375,6 +375,15 @@ pub enum NotificationStatus {
     Enabled,
 }
 
+/// Choices made in Configuration that the engine keeps and agents read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    /// The user lets agents hold back a heavy job until other agents' jobs
+    /// finish. Off, agents start jobs as soon as they need them.
+    #[serde(default)]
+    pub agents_wait_for_jobs: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateStatus {
     pub enabled: bool,
@@ -435,6 +444,9 @@ pub enum Request {
     CheckForUpdates,
     SetAutomaticUpdateChecks {
         enabled: bool,
+    },
+    SetSettings {
+        settings: Settings,
     },
     /// Stop by name, id, or port number.
     Stop {
@@ -502,6 +514,8 @@ pub enum Response {
         apps: Vec<AppUsage>,
         #[serde(default)]
         job_runs: Vec<JobRun>,
+        #[serde(default)]
+        settings: Settings,
     },
     Logs {
         text: String,
@@ -608,12 +622,17 @@ mod tests {
         let Response::Snapshot {
             system,
             notifications,
+            settings,
             ..
         } = response
         else {
             panic!("expected snapshot");
         };
         assert_eq!(notifications, NotificationStatus::Unavailable);
+        assert!(
+            !settings.agents_wait_for_jobs,
+            "agents never wait unless allowed"
+        );
         assert!(system.cpu_percent.is_none());
         assert_eq!(system.memory_total_bytes, 0);
         assert_eq!(system.sampled_at_ms, 0);
@@ -628,6 +647,7 @@ mod tests {
             updates: UpdateStatus::default(),
             apps: vec![],
             job_runs: vec![],
+            settings: Settings::default(),
             system: SystemMetrics {
                 cpu_percent: Some(42.0),
                 memory_used_bytes: 12_000,

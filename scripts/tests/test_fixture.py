@@ -62,6 +62,8 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(updates.current()["updates"]["available_version"], "0.3.0")
         updates.dispatch({"type": "set_automatic_update_checks", "enabled": False})
         self.assertFalse(updates.current()["updates"]["automatic_checks"])
+        updates.dispatch({"type": "set_settings", "settings": {"agents_wait_for_jobs": True}})
+        self.assertTrue(updates.current()["settings"]["agents_wait_for_jobs"])
 
     def test_server_speaks_the_same_newline_json_socket_protocol(self):
         with tempfile.TemporaryDirectory(prefix="pinch-fixture-test-") as directory:

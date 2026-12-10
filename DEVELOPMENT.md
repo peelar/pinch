@@ -201,6 +201,13 @@ processes by PID and start time. An adopted process's exit code may be unknown.
 Managed Stop signals the process group, escalating from SIGTERM to SIGKILL after
 five seconds. Quitting Pinch leaves managed processes running.
 
+Jobs (`--job`) run to completion instead of serving a port. The engine records
+each job's peak CPU and memory and keeps one run per project and name in
+`job-runs.json`: the latest success, or the latest failure until one succeeds.
+A project is the main checkout that its worktrees share. `settings.json` holds
+**Wait for each other's heavy jobs** from Configuration, off by default;
+`pinch load` reports it so agents hold a job back only when the user allows it.
+
 The engine prewarms a resident UI and forwards menu-bar clicks over stdin. The
 resident UI keeps one popover panel for its lifetime, hidden between clicks
 and refreshing its snapshot every second, so a click shows it without waiting

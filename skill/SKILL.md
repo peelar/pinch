@@ -34,11 +34,14 @@ full test runs and large builds as pinch jobs so everyone can see them.
 
 1. Check first: `pinch load` (or `--json`). It shows machine CPU, RAM and
    memory pressure, every running job from any agent or worktree with its
-   usage and estimated time left, and what this project's jobs peaked at in
-   their last successful run.
-2. Decide. If memory pressure is not normal, or available RAM is below the
-   job's last peak memory, wait for the running job that uses the most:
-   `pinch wait <id>`. Then check again.
+   usage and estimated time left, what this project's jobs peaked at in their
+   last successful run, and whether the user lets agents wait for each other.
+2. Only the user decides whether you may hold a job back. If `pinch load`
+   says waiting is off (`"agents_wait_for_jobs": false`), start your job right
+   away; never delay or skip it on your own because of machine load. If
+   waiting is allowed and memory pressure is not normal, or available RAM is
+   below the job's last peak memory, wait for the running job that uses the
+   most: `pinch wait <id>`. Then check again.
 3. Start: `pinch ensure --job --harness claude-code --name e2e --wait -- pnpm test:e2e`.
    In the same checkout, an identical job that is already running is joined
    instead of started twice. Its result may predate your latest edits.

@@ -19,7 +19,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use pinch_client::{home, logs_dir, now_ms, project_root};
 use pinch_proto::{
     AppUsage, Close, Decision, DecisionAnswer, JobRun, Metrics, Origin, ProcessId, ProcessInfo,
-    ProcessKind, Spawn, Status, SystemMetrics,
+    ProcessKind, Settings, Spawn, Status, SystemMetrics,
 };
 use serde::{Deserialize, Serialize};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -83,6 +83,7 @@ struct Inner {
     system_metrics: SystemMetrics,
     apps: Vec<AppUsage>,
     job_runs: Vec<JobRun>,
+    settings: Settings,
     counter: u64,
     last_decisions: Vec<String>,
     last_activity_saved_ms: u64,
@@ -196,6 +197,10 @@ impl Engine {
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or_default(),
+            settings: fs::read(settings_path())
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default(),
             counter: 0,
             last_activity_saved_ms: now,
         };
@@ -272,6 +277,7 @@ impl Engine {
         SystemMetrics,
         Vec<AppUsage>,
         Vec<JobRun>,
+        Settings,
     ) {
         let inner = self.lock();
         let mut processes: Vec<ProcessInfo> =
@@ -286,7 +292,19 @@ impl Engine {
             inner.system_metrics,
             inner.apps.clone(),
             inner.job_runs.clone(),
+            inner.settings,
         )
+    }
+
+    pub fn set_settings(&self, settings: Settings) -> Result<()> {
+        let mut inner = self.lock();
+        let path = settings_path();
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(&settings)?)
+            .and_then(|()| fs::rename(&tmp, &path))
+            .with_context(|| format!("could not save settings to {}", path.display()))?;
+        inner.settings = settings;
+        Ok(())
     }
 
     pub fn recognize(&self, reviewed: &ProcessInfo) -> Result<()> {
@@ -987,6 +1005,10 @@ fn save(inner: &Inner) {
     }
 }
 
+fn settings_path() -> PathBuf {
+    home().join("settings.json")
+}
+
 fn job_runs_path() -> PathBuf {
     home().join("job-runs.json")
 }
@@ -1345,6 +1367,7 @@ mod identity_tests {
                 system_metrics: SystemMetrics::default(),
                 apps: Vec::new(),
                 job_runs: Vec::new(),
+                settings: Settings::default(),
                 counter: 0,
                 last_decisions: Vec::new(),
                 last_activity_saved_ms: 0,
@@ -1445,6 +1468,7 @@ mod identity_tests {
                 system_metrics: SystemMetrics::default(),
                 apps: Vec::new(),
                 job_runs: Vec::new(),
+                settings: Settings::default(),
                 counter: 0,
                 last_decisions: Vec::new(),
                 last_activity_saved_ms: 0,
