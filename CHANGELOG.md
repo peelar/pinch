@@ -1,5 +1,11 @@
 # pinch
 
+## 0.6.0
+
+### Minor Changes
+
+- 8db6e0e: `pinch guide` prints the agent instructions for the installed version. The pinch skill is now a short pointer to it, so agents get updated instructions with each Pinch update instead of after rerunning `pinch setup`. Run `pinch setup` once more to install the short skill.
+
 ## 0.5.0
 
 ### Minor Changes
