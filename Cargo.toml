@@ -29,22 +29,25 @@ tokio = { version = "1", features = ["full"] }
 libc = "0.2"
 sysinfo = "0.39"
 
-# Same GPUI fork + rev as Zeron (github.com/zeronsh/zeron), so its UI
-# components port over unchanged. `runtime_shaders` compiles Metal shaders at
-# runtime, which avoids needing full Xcode for the `metal` compiler.
-gpui = { git = "https://github.com/zeronsh/zui", rev = "361ff20b919fdfb80199ee6d9aed725300cb7d54" }
-gpui_platform = { git = "https://github.com/zeronsh/zui", rev = "361ff20b919fdfb80199ee6d9aed725300cb7d54", features = [
-    "font-kit",
-    "runtime_shaders",
-] }
+# Rune (github.com/anomalyco/rune) is pre-release: pin a `dev` rev. Cargo does not
+# inherit `[patch.crates-io]` from a git dependency, so Rune's forks are patched
+# below at the same rev. Bump `rev` everywhere at once and check Rune's root
+# Cargo.toml for the current patch list.
+rune = { git = "https://github.com/anomalyco/rune", rev = "862b56a434ba0f6411eb0a39b2215d4ed5605ed3", default-features = false }
 
 [profile.dev]
 opt-level = 0
 
-# GPUI is slow unoptimized; optimize dependencies even in dev builds.
+# The renderer is slow unoptimized; optimize dependencies even in dev builds.
 [profile.dev.package."*"]
 opt-level = 2
 
 [profile.release]
 lto = "thin"
 strip = "symbols"
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "862b56a434ba0f6411eb0a39b2215d4ed5605ed3" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "862b56a434ba0f6411eb0a39b2215d4ed5605ed3" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "862b56a434ba0f6411eb0a39b2215d4ed5605ed3" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "862b56a434ba0f6411eb0a39b2215d4ed5605ed3" }

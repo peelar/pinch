@@ -17,8 +17,10 @@ pnpm install --frozen-lockfile
 cargo build --workspace --locked
 ```
 
-GPUI is pinned to Zeron's `zeronsh/zui` fork. Follow the existing revision and
-UI patterns; retain license notices when porting code or assets.
+The UI uses [Rune](https://github.com/anomalyco/rune), pinned to a `dev`
+revision. Cargo does not inherit Rune's `[patch.crates-io]` forks, so the root
+`Cargo.toml` repeats them at the same revision; bump them together. Retain
+license notices when porting code or assets.
 
 ## Local preview
 
@@ -100,6 +102,15 @@ python3 scripts/fixture.py --app "dist/Pinch Fixture.app"
 CLI or socket tests. Keep it running and use the printed directory with the
 bundled CLI, for example `PINCH_HOME=/tmp/pinch-fixture-… pinch ps --json`.
 Add `--verbose` to print the request types received from the UI.
+Debug builds of `pinch-ui` also render headlessly through Rune's tooling, with
+no window or Screen Recording access. Point one at a `--serve-only` fixture:
+
+```sh
+PINCH_HOME=/tmp/pinch-fixture-… target/debug/pinch-ui --dev \
+  --snap out.png --settle --size 400x700 [--theme dark]
+```
+
+`--tree tree.json` dumps the element tree instead; `--help` lists the other flags.
 The checked-in snapshot and logs live in `scripts/fixtures/process-list.json`.
 Timestamps are rebased when read so uptime and quiet durations stay consistent
 across screenshots. macOS screenshot capture still requires Screen Recording
@@ -193,7 +204,7 @@ Public release packaging uses the default `dist/Pinch.app`.
 | `crates/engine` | Engine library plus the `pinchd` composition binary |
 | `crates/macos` | Native menu bar and actionable notifications |
 | `crates/cli` | Agent and terminal commands |
-| `crates/ui` | GPUI process list and log detail view |
+| `crates/ui` | Rune process list and log detail view |
 | `assets/brand` | Daemon, wordmark, menu-bar artwork, and app icon |
 
 Managed children run in their own sessions and write to log files. There is no
@@ -213,7 +224,8 @@ The engine prewarms a resident UI and forwards menu-bar clicks over stdin. The
 resident UI keeps one popover panel for its lifetime, hidden between clicks
 and refreshing its snapshot every second, so a click shows it without waiting
 for the engine. The panel is non-activating: it takes keyboard focus without
-activating `pinch-ui`. Recreating GPUI windows leaks memory, so do not close it.
+activating `pinch-ui`. Opening a hidden panel skips window creation, so hide it
+rather than close it. The window's height follows its content, animated.
 Each sampling pass scans every process outside the registry lock and groups
 them by app bundle (or process name) for the whole-computer usage view. The log view strips
 ANSI sequences and is not virtualized. The engine starts on demand; a launchd

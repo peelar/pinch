@@ -9,8 +9,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 # sysinfo legitimately uses Foundation/IOKit for macOS metrics. Reject desktop
 # frameworks, rather than all Objective-C dependencies.
-DESKTOP_PACKAGE = re.compile(r"^(?:pinch-macos|pinch-ui|gpui(?:[-_].*)?|objc2-app-kit|objc2-user-notifications)$")
-NATIVE_SOURCE = re.compile(r"\b(?:pinch_macos|gpui(?:_\w+)?|objc2(?:_\w+)?|block2)\b")
+DESKTOP_PACKAGE = re.compile(r"^(?:pinch-macos|pinch-ui|rune(?:[-_].*)?|objc2-app-kit|objc2-user-notifications)$")
+NATIVE_SOURCE = re.compile(r"\b(?:pinch_macos|rune(?:_\w+)?|objc2(?:_\w+)?|block2)\b")
 SOCKET_BACKEND = re.compile(r"\b(?:lsof|netstat)\b|/proc/net/")
 
 

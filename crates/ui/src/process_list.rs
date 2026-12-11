@@ -213,9 +213,21 @@ mod tests {
 
     #[test]
     fn exited_history_does_not_affect_window_height_or_keep_empty_groups() {
-        use crate::view::{Snapshot, height_for};
+        use crate::view::{Mode, Popover, Snapshot, view};
+        use rune::{Env, Runtime};
+        // The window fits the popover's laid-out height.
+        let height = |snapshot: &Snapshot| {
+            let state = Popover::new(Mode::Dev, snapshot.clone());
+            let env = Env {
+                system_dark: true,
+                scale: 2.0,
+            };
+            let mut rt = Runtime::new(state, view, (400.0, 700.0), env);
+            rt.frame(0.0);
+            rt.presented("root").unwrap().0[3]
+        };
         let mut snapshot = Snapshot::default();
-        let empty_height = height_for(&snapshot);
+        let empty_height = height(&snapshot);
         snapshot.processes.push(process(
             "old",
             Origin::Managed,
@@ -224,14 +236,14 @@ mod tests {
             100,
         ));
         snapshot.decisions.push(decision("old"));
-        assert_eq!(height_for(&snapshot), empty_height);
+        assert_eq!(height(&snapshot), empty_height);
         snapshot
             .processes
             .push(process("live", Origin::Managed, Status::Running, 0.0, 20));
-        let with_history = height_for(&snapshot);
+        let with_history = height(&snapshot);
         snapshot.processes.remove(0);
         snapshot.decisions.clear();
-        assert_eq!(height_for(&snapshot), with_history);
+        assert_eq!(height(&snapshot), with_history);
     }
 
     #[test]
