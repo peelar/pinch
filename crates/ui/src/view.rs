@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use pinch_client::{now_ms, onboarding, request, request_autostart};
 use pinch_proto::{
     AppUsage, Close, Decision, DecisionAnswer, NotificationStatus, Origin, ProcessGroup,
-    ProcessInfo, Request, Response, Settings, SystemMetrics, app_name,
+    ProcessInfo, ProcessKind, Request, Response, Settings, Strain, StrainCause, SystemMetrics,
+    Workload, app_name,
 };
 use rune::{
     AppHandle, Color, Cursor, Cx, El, Family, ImageCache, ScrollSpec, TextStyle, Tx, col, el, row,
@@ -49,6 +50,8 @@ pub struct Snapshot {
     pub processes: Vec<ProcessInfo>,
     pub decisions: Vec<Decision>,
     pub apps: Vec<AppUsage>,
+    pub workloads: Vec<Workload>,
+    pub strain: Option<Strain>,
     pub settings: Settings,
     pub error: Option<String>,
     /// Offer to install the pinch skill into detected agent harnesses.
@@ -82,6 +85,8 @@ pub fn fetch(mode: Mode) -> Snapshot {
             updates,
             apps,
             settings,
+            workloads,
+            strain,
             ..
         }) => Snapshot {
             loading: false,
@@ -91,6 +96,8 @@ pub fn fetch(mode: Mode) -> Snapshot {
             processes,
             decisions,
             apps,
+            workloads,
+            strain,
             settings,
             error: None,
             onboarding,
@@ -119,6 +126,75 @@ pub fn fetch_logs(name: &str) -> Option<String> {
     }) {
         Ok(Response::Logs { text }) => Some(text),
         _ => None,
+    }
+}
+
+/// Something using the Mac's CPU or memory that the user can act on.
+#[derive(Clone, Copy)]
+pub enum Usage<'a> {
+    App(&'a AppUsage),
+    Workload(&'a Workload),
+}
+
+impl Usage<'_> {
+    fn value(self, measure: Measure) -> f64 {
+        let (cpu, memory) = match self {
+            Self::App(a) => (a.cpu_percent, a.memory_bytes),
+            Self::Workload(w) => (w.cpu_percent, w.memory_bytes),
+        };
+        match measure {
+            Measure::Cpu => f64::from(cpu),
+            Measure::Memory => memory as f64,
+        }
+    }
+}
+
+/// Apps and workloads, heaviest first by `measure`.
+pub fn usage_rows(snapshot: &Snapshot, measure: Measure) -> Vec<Usage<'_>> {
+    let mut rows: Vec<Usage> = snapshot
+        .apps
+        .iter()
+        .map(Usage::App)
+        .chain(snapshot.workloads.iter().map(Usage::Workload))
+        .collect();
+    if measure == Measure::Cpu {
+        // Idle apps are noise when looking for what burns CPU.
+        rows.retain(|u| u.value(Measure::Cpu) >= 0.5);
+    }
+    rows.sort_by(|a, b| b.value(measure).total_cmp(&a.value(measure)));
+    rows
+}
+
+/// How many causes the list leads with while the Mac is strained.
+const CAUSE_ROWS: usize = 3;
+
+/// What the Mac is struggling under: while it is strained, the few heaviest
+/// things the user can stop or quit, by the resource that is short.
+pub fn causes(snapshot: &Snapshot) -> Vec<Usage<'_>> {
+    let Some(strain) = snapshot.strain else {
+        return Vec::new();
+    };
+    let measure = strain_measure(strain);
+    let enough = match measure {
+        Measure::Memory => (512u64 << 20) as f64,
+        Measure::Cpu => 50.0,
+    };
+    let mut rows = usage_rows(snapshot, measure);
+    rows.retain(|u| {
+        u.value(measure) >= enough
+            && match u {
+                Usage::App(a) => a.close.is_some(),
+                Usage::Workload(_) => true,
+            }
+    });
+    rows.truncate(CAUSE_ROWS);
+    rows
+}
+
+fn strain_measure(strain: Strain) -> Measure {
+    match strain.cause {
+        StrainCause::Memory => Measure::Memory,
+        StrainCause::Cpu => Measure::Cpu,
     }
 }
 
@@ -694,6 +770,7 @@ fn list(s: &Popover, theme: Theme, images: Option<&ImageCache>) -> El {
     if let Some(error) = &s.snapshot.error {
         body = body.child(error_line(error, theme).px(16.0).py(8.0));
     }
+    body = body.children(cause_section(s, theme, images));
     let servers = servers(s, &list, theme, images);
     if servers.is_empty() && s.snapshot.error.is_none() && !s.snapshot.loading {
         let mut empty = col().center().gap(4.0).py(32.0);
@@ -913,6 +990,7 @@ fn server_row(
             primary,
             secondary,
             share: None,
+            actions_visible: false,
         },
         actions,
         confirm,
@@ -950,6 +1028,128 @@ fn apps(s: &Popover, list: &ProcessList<'_>, theme: Theme, images: Option<&Image
         ));
     }
     out
+}
+
+/// Leads the list while the Mac is struggling: what is causing it, each with
+/// a way to stop it. The title says what is wrong in plain words.
+fn cause_section(s: &Popover, theme: Theme, images: Option<&ImageCache>) -> Vec<El> {
+    let (Some(strain), causes) = (s.snapshot.strain, causes(&s.snapshot)) else {
+        return Vec::new();
+    };
+    if causes.is_empty() {
+        return Vec::new();
+    }
+    let (title, color) = match (strain.cause, strain.critical) {
+        (StrainCause::Memory, true) => ("YOUR MAC IS OUT OF MEMORY", theme.danger),
+        (StrainCause::Memory, false) => ("YOUR MAC IS LOW ON MEMORY", theme.stale),
+        (StrainCause::Cpu, _) => ("YOUR CPU IS MAXED OUT", theme.stale),
+    };
+    let header = row()
+        .key("causes")
+        .center_y()
+        .px(16.0)
+        .pt(12.0)
+        .pb(4.0)
+        .child(text(title).font(mono(10.0, 600.0)).color(color));
+    let measure = strain_measure(strain);
+    let mut out = vec![header];
+    for (index, usage) in causes.into_iter().enumerate() {
+        out.push(usage_row(
+            s, "cause", index, usage, measure, None, theme, images,
+        ));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn usage_row(
+    s: &Popover,
+    prefix: &'static str,
+    index: usize,
+    usage: Usage<'_>,
+    measure: Measure,
+    share: Option<f32>,
+    theme: Theme,
+    images: Option<&ImageCache>,
+) -> El {
+    match usage {
+        Usage::App(app) => app_row(s, prefix, index, app, measure, share, None, theme, images),
+        Usage::Workload(workload) => {
+            workload_row(s, prefix, workload, measure, share, theme, images)
+        }
+    }
+}
+
+/// One command and what it started, whoever started it.
+fn workload_row(
+    s: &Popover,
+    prefix: &'static str,
+    workload: &Workload,
+    measure: Measure,
+    share: Option<f32>,
+    theme: Theme,
+    images: Option<&ImageCache>,
+) -> El {
+    // Rows re-sort every second; a pending Stop must stay on its workload.
+    let key = format!("{prefix}-{}", workload.id);
+    let (primary, secondary) = match measure {
+        Measure::Cpu => (
+            format!("{:.0}%", workload.cpu_percent),
+            resources::bytes(workload.memory_bytes),
+        ),
+        Measure::Memory => (
+            resources::bytes(workload.memory_bytes),
+            format!("{:.0}% CPU", workload.cpu_percent),
+        ),
+    };
+    let mut subtitle: Vec<String> = workload.started_by.iter().cloned().collect();
+    subtitle.extend(workload.place());
+    subtitle.push(match workload.process_count {
+        1 => "1 process".to_string(),
+        n => format!("{n} processes"),
+    });
+    let confirm_key = key.clone();
+    let stop = icon_button(
+        format!("{key}-stop"),
+        icons::X,
+        "Stop…",
+        theme.danger,
+        theme,
+    )
+    .on_press(move |s: &mut Popover| s.confirm = Some(confirm_key.clone()));
+    let confirm = (s.confirm.as_deref() == Some(key.as_str())).then(|| {
+        let id = workload.id.clone();
+        confirm_buttons(&key, "Stop", theme, move |s, tx| {
+            s.send(Request::StopWorkload { id: id.clone() }, tx)
+        })
+    });
+    let kind = workload
+        .command
+        .first()
+        .map_or(ProcessKind::Other(String::new()), |exe| {
+            ProcessKind::from_exe(exe)
+        });
+    render_row(
+        Row {
+            key,
+            dot: Dot::Filled(theme.running),
+            icon: images.map(|i| icons::runtime(i, &kind)),
+            title: workload.name.clone(),
+            subtitle: subtitle.join(" · "),
+            subtitle_color: theme.faint,
+            details: Some(vec![
+                workload.command.join(" "),
+                format!("Directory: {}", workload.cwd),
+            ]),
+            primary,
+            secondary,
+            share,
+            actions_visible: prefix == "cause",
+        },
+        vec![stop],
+        confirm,
+        theme,
+    )
 }
 
 /// Cancel and a red confirm button, shown in place of a row's numbers.
@@ -1251,22 +1451,13 @@ fn toggle(key: &'static str, label: &'static str, on: bool, theme: Theme) -> El 
 /// Whole-computer usage by app: what to look at when the meters are red.
 fn usage(s: &Popover, measure: Measure, theme: Theme, images: Option<&ImageCache>) -> El {
     let system = &s.snapshot.system;
-    let mut apps: Vec<&AppUsage> = s.snapshot.apps.iter().collect();
-    match measure {
-        Measure::Cpu => {
-            // Idle apps are noise when looking for what burns CPU.
-            apps.retain(|a| a.cpu_percent >= 0.5);
-            apps.sort_by(|a, b| b.cpu_percent.total_cmp(&a.cpu_percent))
-        }
-        Measure::Memory => apps.sort_by_key(|a| std::cmp::Reverse(a.memory_bytes)),
-    }
-    apps.truncate(USAGE_ROWS);
-    let empty = apps.is_empty();
-    let value = |app: &AppUsage| match measure {
-        Measure::Cpu => app.cpu_percent as f64,
-        Measure::Memory => app.memory_bytes as f64,
-    };
-    let max = apps.first().map_or(0.0, |a| value(a)).max(f64::EPSILON);
+    let mut usages = usage_rows(&s.snapshot, measure);
+    usages.truncate(USAGE_ROWS);
+    let empty = usages.is_empty();
+    let max = usages
+        .first()
+        .map_or(0.0, |u| u.value(measure))
+        .max(f64::EPSILON);
     let summary = match measure {
         Measure::Cpu => system.cpu_percent.map_or_else(
             || "Measuring…".to_string(),
@@ -1293,19 +1484,18 @@ fn usage(s: &Popover, measure: Measure, theme: Theme, images: Option<&ImageCache
             theme,
         ),
     };
-    let rows: Vec<El> = apps
+    let rows: Vec<El> = usages
         .into_iter()
         .enumerate()
-        .map(|(index, app)| {
-            let share = (value(app) / max).clamp(0.0, 1.0) as f32;
-            app_row(
+        .map(|(index, usage)| {
+            let share = (usage.value(measure) / max).clamp(0.0, 1.0) as f32;
+            usage_row(
                 s,
                 "usage",
                 index,
-                app,
+                usage,
                 measure,
                 Some(share),
-                None,
                 theme,
                 images,
             )
@@ -1375,11 +1565,13 @@ fn usage(s: &Popover, measure: Measure, theme: Theme, images: Option<&ImageCache
     let mut list = col().key("usage-list").pb(8.0);
     if empty {
         list = list.child(
-            text(if s.snapshot.apps.is_empty() {
-                "Measuring…"
-            } else {
-                "Nothing is using noticeable CPU."
-            })
+            text(
+                if s.snapshot.apps.is_empty() && s.snapshot.workloads.is_empty() {
+                    "Measuring…"
+                } else {
+                    "Nothing is using noticeable CPU."
+                },
+            )
             .font(font(12.0, 400.0))
             .color(theme.faint)
             .px(16.0)
@@ -1409,7 +1601,11 @@ fn app_row(
     theme: Theme,
     images: Option<&ImageCache>,
 ) -> El {
-    let key = format!("{prefix}-{index}");
+    // Rows re-sort every second; a pending Quit must stay on its app.
+    let key = match app.close {
+        Some(close) => format!("{prefix}-pid-{}", close.pid()),
+        None => format!("{prefix}-{index}"),
+    };
     let (primary, secondary) = match measure {
         Measure::Cpu => (
             format!("{:.0}%", app.cpu_percent),
@@ -1481,6 +1677,7 @@ fn app_row(
             primary,
             secondary,
             share,
+            actions_visible: prefix == "cause",
         },
         actions,
         confirm,
@@ -1565,6 +1762,8 @@ struct Row {
     primary: String,
     secondary: String,
     share: Option<f32>,
+    /// Show actions without hovering, where acting is the point.
+    actions_visible: bool,
 }
 
 /// The shared row: dot, icon, name and subtitle, then the numbers, with
@@ -1591,7 +1790,12 @@ fn render_row(row_spec: Row, actions: Vec<El>, confirm: Option<El>, theme: Theme
     let right = confirm.unwrap_or_else(|| {
         let mut right = row().center_y().gap(8.0);
         if !actions.is_empty() {
-            right = right.child(row().gap(4.0).group_opacity(0.0, 1.0).children(actions));
+            let actions = row().gap(4.0).children(actions);
+            right = right.child(if row_spec.actions_visible {
+                actions
+            } else {
+                actions.group_opacity(0.0, 1.0)
+            });
         }
         right.child(numbers)
     });
@@ -1891,6 +2095,108 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.1);
+    }
+
+    /// Requests that reached the stand-in engine, as JSON lines.
+    static RECEIVED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    /// Answer requests in the isolated home like an engine would, recording
+    /// each one, so a test can check what a button sent.
+    fn stand_in_engine() {
+        use std::io::{BufRead, BufReader, Write};
+        isolate();
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let path = pinch_client::socket_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let _ = std::fs::remove_file(&path);
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut line = String::new();
+                    let mut reader = BufReader::new(&stream);
+                    if reader.read_line(&mut line).is_err() {
+                        continue;
+                    }
+                    let reply = if line.contains(r#""type":"snapshot""#) {
+                        r#"{"type":"snapshot","processes":[],"decisions":[]}"#
+                    } else {
+                        r#"{"type":"ok"}"#
+                    };
+                    RECEIVED.lock().unwrap().push(line.trim().to_string());
+                    let _ = (&stream).write_all(format!("{reply}\n").as_bytes());
+                }
+            });
+        });
+    }
+
+    fn workload(id: &str, name: &str, gib: u64) -> Workload {
+        Workload {
+            id: id.into(),
+            name: name.into(),
+            command: vec!["pnpm".into(), "test:e2e".into()],
+            cwd: "/work".into(),
+            repo: None,
+            project: None,
+            branch: None,
+            started_by: Some("Claude Code".into()),
+            process: None,
+            process_count: 3,
+            cpu_percent: 100.0,
+            memory_bytes: gib << 30,
+            started_at_ms: 0,
+        }
+    }
+
+    fn strained(workloads: Vec<Workload>) -> Snapshot {
+        Snapshot {
+            workloads,
+            strain: Some(Strain {
+                since_ms: 0,
+                cause: StrainCause::Memory,
+                critical: true,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn stop_stays_on_its_workload_when_the_list_resorts() {
+        stand_in_engine();
+        let mut rt = runtime(strained(vec![
+            workload("w:1:1", "e2e", 3),
+            workload("w:2:2", "build", 2),
+        ]));
+        tap(&mut rt, "cause-w:1:1-stop");
+        // The next sample makes the other workload heavier.
+        rt.state.apply(
+            strained(vec![
+                workload("w:2:2", "build", 4),
+                workload("w:1:1", "e2e", 3),
+            ]),
+            None,
+        );
+        rt.frame(0.1);
+        tap(&mut rt, "cause-w:1:1-confirm");
+        let received = RECEIVED.lock().unwrap();
+        assert!(
+            received
+                .iter()
+                .any(|r| r == r#"{"type":"stop_workload","id":"w:1:1"}"#),
+            "Stop sent {received:?}"
+        );
+        assert!(!received.iter().any(|r| r.contains("w:2:2")));
+    }
+
+    #[test]
+    fn the_list_leads_with_causes_only_while_strained() {
+        let rt = runtime(strained(vec![workload("w:1:1", "e2e", 3)]));
+        assert!(rt.find("causes").is_some());
+        assert!(rt.find("cause-w:1:1-stop").is_some());
+        let mut calm = strained(vec![workload("w:1:1", "e2e", 3)]);
+        calm.strain = None;
+        let rt = runtime(calm);
+        assert!(rt.find("causes").is_none());
     }
 
     #[test]
