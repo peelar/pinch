@@ -77,8 +77,10 @@ fn main() {
         .window_options(options)
         .fit_content_height()
         .on_focus(on_focus);
+    // Accessory: no Dock icon or Command-Tab entry, and launching doesn't
+    // activate the app, so Stage Manager leaves the user's windows alone.
     let app = if mode == Mode::Resident {
-        app.windowless()
+        app.accessory().windowless()
     } else {
         app
     };
