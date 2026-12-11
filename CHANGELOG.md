@@ -1,5 +1,13 @@
 # pinch
 
+## 0.6.1
+
+### Patch Changes
+
+- 81d5ad6: Rebuild the popover with Rune. It looks the same, fits its content instead of
+  estimating its height, resizes smoothly between screens, and keeps your place
+  in the log view when you scroll up instead of jumping to new output.
+
 ## 0.6.0
 
 ### Minor Changes
