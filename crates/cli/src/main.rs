@@ -12,7 +12,8 @@ use clap::{Args, Parser, Subcommand};
 use pinch_client::{now_ms, project_root, request_autostart};
 use pinch_proto::{
     AgentMetadata, AppUsage, Decision, DecisionAnswer, Harness, JobRun, MemoryPressure, Origin,
-    ProcessInfo, Request, Response, Settings, Spawn, Status, SystemMetrics,
+    ProcessInfo, Request, Response, Settings, Spawn, Status, StoppedWorkload, Strain, StrainCause,
+    SystemMetrics, Workload,
 };
 
 #[derive(Parser)]
@@ -192,8 +193,12 @@ struct Snapshot {
     system: SystemMetrics,
     job_runs: Vec<JobRun>,
     settings: Settings,
-    /// Heaviest groups of processes Pinch did not start.
+    /// Heaviest apps on the computer.
     apps: Vec<AppUsage>,
+    /// Heaviest workloads on the computer, whoever started them.
+    workloads: Vec<Workload>,
+    strain: Option<Strain>,
+    stopped_workloads: Vec<StoppedWorkload>,
 }
 
 fn snapshot() -> Result<Snapshot> {
@@ -205,6 +210,9 @@ fn snapshot() -> Result<Snapshot> {
             job_runs,
             settings,
             apps,
+            workloads,
+            strain,
+            stopped_workloads,
             ..
         } => Ok(Snapshot {
             processes,
@@ -213,6 +221,9 @@ fn snapshot() -> Result<Snapshot> {
             job_runs,
             settings,
             apps,
+            workloads,
+            strain,
+            stopped_workloads,
         }),
         other => bail!("unexpected reply: {other:?}"),
     }
@@ -569,13 +580,18 @@ fn load(json: bool) -> Result<()> {
     // Pinch's own jobs and servers are already excluded from this list.
     let mut others: Vec<&AppUsage> = snap.apps.iter().collect();
     others.sort_by_key(|a| std::cmp::Reverse(a.memory_bytes));
+    let mut workloads: Vec<&Workload> = snap.workloads.iter().collect();
+    workloads.sort_by_key(|w| std::cmp::Reverse(w.memory_bytes));
 
     if json {
         print_json(&serde_json::json!({
             "agents_wait_for_jobs": snap.settings.agents_wait_for_jobs,
             "system": snap.system,
+            "strain": snap.strain,
             "running_jobs": running,
-            "other_processes": others,
+            "workloads": workloads,
+            "apps": others,
+            "stopped_by_user": snap.stopped_workloads,
             "project": project,
             "job_runs": past,
         }));
@@ -583,6 +599,9 @@ fn load(json: bool) -> Result<()> {
     }
 
     println!("{}", machine_line(&snap.system));
+    if let Some(strain) = snap.strain {
+        println!("{}", strain_line(strain));
+    }
     println!("{}\n", waiting_line(snap.settings));
     println!("RUNNING JOBS (ALL AGENTS)");
     if running.is_empty() {
@@ -634,7 +653,50 @@ fn load(json: bool) -> Result<()> {
         }
     }
     println!();
-    println!("OTHER PROCESSES (NOT STARTED THROUGH PINCH)");
+    println!("HEAVIEST WORKLOADS (ANY AGENT OR TERMINAL, WITH OR WITHOUT PINCH)");
+    if workloads.is_empty() {
+        println!("  none measured yet");
+    } else {
+        println!(
+            "  {:<28} {:>5} {:>7} {:>5}  WHERE",
+            "WORKLOAD", "CPU", "MEM", "PROCS"
+        );
+        for w in workloads.iter().take(OTHER_ROWS) {
+            println!(
+                "  {:<28} {:>5} {:>7} {:>5}  {}",
+                truncate(&w.name, 28),
+                format!("{:.0}%", w.cpu_percent),
+                bytes(w.memory_bytes),
+                w.process_count,
+                workload_place(w)
+            );
+        }
+    }
+    println!();
+    if !snap.stopped_workloads.is_empty() {
+        println!("STOPPED BY THE USER (LAST 24H)");
+        for stopped in &snap.stopped_workloads {
+            let why = match stopped.strain {
+                Some(StrainCause::Memory) => " while memory was running low",
+                Some(StrainCause::Cpu) => " while the CPU was maxed out",
+                None => "",
+            };
+            println!(
+                "  {} ago: {} ({}, {:.0}% CPU){why}  {}",
+                duration(now_ms().saturating_sub(stopped.stopped_at_ms)),
+                truncate(&stopped.workload.name, 40),
+                bytes(stopped.workload.memory_bytes),
+                stopped.workload.cpu_percent,
+                workload_place(&stopped.workload)
+            );
+        }
+        println!(
+            "  If one of these was yours, the user stopped it on purpose. Don't rerun it \
+             unchanged: run less of it, or ask the user."
+        );
+        println!();
+    }
+    println!("APPS");
     if others.is_empty() {
         println!("  none measured yet");
     } else {
@@ -679,6 +741,37 @@ fn load(json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn strain_line(strain: Strain) -> String {
+    let what = match (strain.cause, strain.critical) {
+        (StrainCause::Memory, true) => "memory pressure is critical",
+        (StrainCause::Memory, false) => "memory pressure is high",
+        (StrainCause::Cpu, _) => "the CPU has been maxed out",
+    };
+    format!(
+        "strain: {what} for {}",
+        duration(now_ms().saturating_sub(strain.since_ms))
+    )
+}
+
+/// `pinch@main · Claude Code`.
+fn workload_place(w: &Workload) -> String {
+    let mut parts: Vec<String> = w.place().into_iter().collect();
+    parts.extend(w.started_by.clone());
+    if w.process.is_some() {
+        parts.push("via pinch".into());
+    }
+    parts.join(" · ")
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max - 1).collect();
+    out.push('…');
+    out
 }
 
 /// What the user allows, phrased for the agent reading `pinch load`.

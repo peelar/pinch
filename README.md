@@ -17,6 +17,10 @@ still need it.
   may wait for each other.
 - **Know what's running.** Ports, logs, CPU, memory, and agent attribution in
   your menu bar.
+- **See what's slowing your Mac.** When memory or CPU runs out, the menu bar
+  icon changes color and the popover lists the workloads (a command and
+  everything it started) and apps causing it, with a Stop button, whether or
+  not they were started through Pinch.
 - **Clean up on your terms.** Stop unused processes or keep them running. Your servers survive
   Pinch updates and restarts.
 
