@@ -65,8 +65,10 @@ Use a bundle built from this checkout so its UI and fixture protocol match.
 The default scene lists Servers (two agent workspaces, one with a running test
 job and one with a stale server, and two servers started outside Pinch, one
 recognized) and Apps (heavy apps, an agent's automated Chrome beside the user's
-own, and Raycast with the server it runs). Hover rows, open logs or Configuration, and try recognize,
-undo, Stop, Stop stale, and Close.
+own, and Raycast with the server it runs) on the Running tab, and sample agent
+leftovers on the Disk tab, which the DISK meter also opens. Hover rows, open
+logs or Configuration, and try recognize, undo, Stop, Stop stale, Close, and
+Delete.
 Actions change the sample data; restarting the command resets it.
 
 The runner starts a fixture socket in a temporary `PINCH_HOME` and launches the
@@ -378,6 +380,58 @@ macOS notification permission is required for banners. When notifications are
 off, suggestions remain in the popover and `pinch inbox`. To test the quiet
 interval, set `PINCH_STALE_AFTER_SECS=30` when starting an isolated engine; changing
 it does not affect an already-running engine.
+
+### Agent leftovers on disk
+
+The engine scans for what coding agents leave on disk one minute after it
+starts, every six hours, and on request (`pinch disk --refresh`, **Scan** in the
+popover). It looks in each agent app's own folder (`~/.t3/worktrees`,
+`~/.codex/worktrees`, `~/conductor/workspaces`, `~/.cursor/worktrees`,
+`~/.grok/worktrees`, `~/.sculptor/workspaces`, vibe-kanban's temporary
+worktrees, and `.claude/worktrees` in their repositories), T3 Code's chat
+scratch folders, Claude Code's per-session temporary folders, and Docker
+Compose containers started from an agent's folder that is now gone. Docker is
+queried only when its engine already runs.
+
+A worktree is safe to delete when nothing could be lost and its work is finished.
+It is kept with uncommitted or untracked changes, detached commits no ref
+contains, ignored files that tools do not recreate (`.env.local`, but not
+`node_modules`), a git lock, an open or pinned thread, an agent database Pinch
+could not read, activity in the last day, a process running inside it, or a
+running container started from it or from its session's temporary folder.
+Otherwise its thread being settled, archived or deleted (T3 Code, Codex) makes
+it finished, or else a week without commits, checkouts, or staging. A scratch
+folder needs its chat archived or deleted and a quiet week; a session's
+temporary folder needs its session folder gone and a quiet day. Thread state
+comes from the apps' private SQLite databases, read with `/usr/bin/sqlite3` in
+read-only mode; a failed read keeps everything.
+
+Verdicts publish first; sizes fill in afterwards, measured four folders at a
+time at throttled disk priority and cached until a folder's fingerprint
+(folder, `node_modules`, `target`, `.next`, index, and reflog times) changes.
+A size is what removal frees: hard-linked files, such as pnpm's store, count
+only when all their links are inside. APFS clones are not detected, so a
+cloned checkout overstates. Results persist in `disk.json`. In the popover's
+Disk tab, one Compose project's containers and all session folders share a row.
+
+Deleting checks each item again first; a refusal shows as the item's reason
+until the next scan. Worktrees go through `git worktree remove` without
+`--force`, so git refuses changes and locks and the branch stays; removal has
+no short deadline, since stopping it halfway would leave a broken checkout, and
+the client waits for `DeleteLeftovers` without a read timeout. Folders move to the
+Trash through macOS's `/usr/bin/trash`, so Finder's Put Back works; containers
+go through `docker rm` without `-f`, keeping their volumes. A scan requested
+while one runs starts again once it finishes. Discovery, judging, and removal
+live in `crates/engine/src/disk/`.
+
+`PINCH_DISK_HOME` points every scanned location at a test directory and turns
+Docker off, so deleting can be tried on throwaway repositories; the
+`delete_checks_again_and_removes_only_what_is_still_safe` test builds such a
+home. Without it, a development engine scans and deletes in the real home:
+
+```sh
+PINCH_HOME="$PWD/target/pd" PINCH_DISK_HOME="$PWD/target/sb" target/debug/pinchd --headless
+```
 
 ### Brand assets
 

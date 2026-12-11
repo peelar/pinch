@@ -1,6 +1,6 @@
 //! Compact views of the engine's cached whole-computer metrics.
 
-use pinch_proto::{AppUsage, Close, MemoryPressure, SystemMetrics};
+use pinch_proto::{AppUsage, Close, DiskSummary, MemoryPressure, SystemMetrics};
 use rune::{Color, Cursor, El, el, row, text};
 
 use crate::theme::Theme;
@@ -33,6 +33,43 @@ pub fn indicators(usage: &SystemMetrics, theme: Theme) -> El {
             memory_details(usage),
             theme,
         ))
+}
+
+/// What agents left on disk that Pinch can delete; opens the Disk tab.
+pub fn disk_meter(disk: &DiskSummary, theme: Theme) -> El {
+    let (value, color, line) = match disk.scanned_at_ms {
+        None => ("–".to_string(), theme.faint, "Not scanned yet".to_string()),
+        Some(_) if disk.deletable_count == 0 => (
+            "0".to_string(),
+            theme.faint,
+            "Nothing agents left behind is safe to delete".to_string(),
+        ),
+        Some(_) => (
+            bytes(disk.deletable_bytes),
+            theme.muted,
+            format!(
+                "{} safe to delete in {} items agents left behind",
+                bytes(disk.deletable_bytes),
+                disk.deletable_count
+            ),
+        ),
+    };
+    row()
+        .key("meter-disk")
+        .role("button")
+        .label("Agent leftovers on disk")
+        .center_y()
+        .gap(4.0)
+        .padding(4.0)
+        .radius(6.0)
+        .cursor(Cursor::Pointer)
+        .hover_fill(theme.hover)
+        .on_press(|s: &mut Popover, tx: &mut rune::Tx| s.open_disk(tx))
+        .child(text("DISK").font(font(9.0, 400.0)).color(theme.muted))
+        .child(text(value).font(font(9.0, 500.0)).color(color))
+        .help("Agent leftovers")
+        .help_row(line)
+        .help_row("Worktrees, scratch folders and containers · click to review")
 }
 
 pub fn memory_percent(usage: &SystemMetrics) -> Option<f32> {

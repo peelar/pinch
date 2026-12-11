@@ -108,17 +108,29 @@ fn main() {
 fn poll(handle: AppHandle<Popover>, mode: Mode) {
     std::thread::spawn(move || {
         let logs_for = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let disk_open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shared = logs_for.clone();
-        handle.update(move |s, _| s.logs_for = shared);
+        let shared_disk = disk_open.clone();
+        handle.update(move |s, _| {
+            s.logs_for = shared;
+            s.disk_open = shared_disk;
+        });
         loop {
             let name = logs_for.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let snapshot = view::fetch(mode);
             let logs = name.and_then(|name| view::fetch_logs(&name));
+            let disk = disk_open
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .then(view::fetch_disk)
+                .flatten();
             let panel = handle.clone();
             // A hidden panel takes the data without re-rendering; showing it
             // commits a frame anyway.
             handle.update_if(move |s, _| {
                 s.apply(snapshot, logs);
+                if disk.is_some() {
+                    s.disk = disk;
+                }
                 mode != Mode::Resident || panel.is_visible()
             });
             std::thread::sleep(Duration::from_secs(1));

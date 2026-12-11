@@ -1,14 +1,15 @@
 //! The popover: a live list of processes with pending decisions on top, and
 //! a log view you drill into.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pinch_client::{now_ms, onboarding, request, request_autostart};
 use pinch_proto::{
-    AppUsage, Close, Decision, DecisionAnswer, NotificationStatus, Origin, ProcessGroup,
-    ProcessInfo, ProcessKind, Request, Response, Settings, Strain, StrainCause, SystemMetrics,
-    Workload, app_name,
+    AppUsage, Close, Decision, DecisionAnswer, DiskReport, DiskSummary, NotificationStatus, Origin,
+    ProcessGroup, ProcessInfo, ProcessKind, Request, Response, Settings, Strain, StrainCause,
+    SystemMetrics, Workload, app_name,
 };
 use rune::{
     AppHandle, Color, Cursor, Cx, El, Family, ImageCache, ScrollSpec, Span, TextStyle, Tx, col, el,
@@ -20,6 +21,8 @@ use crate::process_list::ProcessList;
 use crate::resources::{self, Measure};
 use crate::theme::{self, Theme};
 use crate::whats_new::{self, WhatsNew};
+
+mod disk;
 
 pub const WIDTH: f32 = 400.0;
 const LOG_HEIGHT: f32 = 520.0;
@@ -55,6 +58,7 @@ pub struct Snapshot {
     pub workloads: Vec<Workload>,
     pub strain: Option<Strain>,
     pub settings: Settings,
+    pub disk: DiskSummary,
     pub error: Option<String>,
     /// Offer to install the pinch skill into detected agent harnesses.
     pub onboarding: bool,
@@ -89,6 +93,7 @@ pub fn fetch(mode: Mode) -> Snapshot {
             settings,
             workloads,
             strain,
+            disk,
             ..
         }) => Snapshot {
             loading: false,
@@ -101,6 +106,7 @@ pub fn fetch(mode: Mode) -> Snapshot {
             workloads,
             strain,
             settings,
+            disk,
             error: None,
             onboarding,
         },
@@ -120,6 +126,8 @@ pub fn fetch(mode: Mode) -> Snapshot {
     icons::prepare_app_icons(snapshot.apps.iter().filter_map(|a| a.app_bundle.as_deref()));
     snapshot
 }
+
+pub use disk::fetch as fetch_disk;
 
 pub fn fetch_logs(name: &str) -> Option<String> {
     match request(&Request::Logs {
@@ -309,17 +317,32 @@ pub enum Screen {
     WhatsNew,
     Logs { name: String, text: String },
     Usage(Measure),
+    Disk,
+}
+
+impl Screen {
+    /// Running and Disk sit side by side; the rest open from them.
+    fn is_tab(&self) -> bool {
+        matches!(self, Screen::List | Screen::Disk)
+    }
 }
 
 pub struct Popover {
     pub mode: Mode,
     pub snapshot: Snapshot,
     pub screen: Screen,
+    /// The tab the other screens return to.
+    tab: Screen,
     answering: bool,
     /// The row whose Stop, Quit, or Close is awaiting confirmation.
     confirm: Option<String>,
     /// Which log the poller should refresh, shared with its thread.
     pub logs_for: Arc<Mutex<Option<String>>>,
+    /// The last disk report; the poller refreshes it while Disk is open.
+    pub disk: Option<DiskReport>,
+    pub disk_open: Arc<AtomicBool>,
+    /// A deletion is running; its buttons wait for it.
+    deleting: bool,
     pub images: Option<ImageCache>,
     pub handle: Option<AppHandle<Popover>>,
     /// Whether the window has keyboard focus.
@@ -335,9 +358,13 @@ impl Popover {
             mode,
             snapshot,
             screen: Screen::List,
+            tab: Screen::List,
             answering: false,
             confirm: None,
             logs_for: Arc::default(),
+            disk: None,
+            disk_open: Arc::default(),
+            deleting: false,
             images: None,
             handle: None,
             focused: false,
@@ -378,7 +405,12 @@ impl Popover {
             Screen::Logs { name, .. } => Some(name.clone()),
             _ => None,
         };
+        self.disk_open
+            .store(screen == Screen::Disk, Ordering::Relaxed);
         self.confirm = None;
+        if screen.is_tab() {
+            self.tab = screen.clone();
+        }
         self.screen = screen;
     }
 
@@ -508,6 +540,15 @@ impl Popover {
         self.set_screen(Screen::Usage(measure));
     }
 
+    pub fn open_disk(&mut self, tx: &mut Tx) {
+        self.set_screen(Screen::Disk);
+        self.background(
+            disk::fetch,
+            |s, report, _| s.disk = report.or(s.disk.take()),
+            tx,
+        );
+    }
+
     fn close_app(&mut self, app: &AppUsage, tx: &mut Tx) {
         self.confirm = None;
         match app.close {
@@ -535,7 +576,7 @@ impl Popover {
     }
 
     fn back(&mut self) {
-        self.set_screen(Screen::List);
+        self.set_screen(self.tab.clone());
     }
 
     pub fn escape(&mut self, tx: &mut Tx) {
@@ -546,7 +587,7 @@ impl Popover {
             Screen::Logs { .. } | Screen::Configuration | Screen::WhatsNew | Screen::Usage(_) => {
                 self.back()
             }
-            Screen::List => self.dismiss(tx),
+            Screen::List | Screen::Disk => self.dismiss(tx),
         }
     }
 
@@ -593,12 +634,17 @@ pub fn view(s: &Popover, cx: &mut Cx<Popover>) -> El {
     let theme = Theme::for_dark(cx.system_dark());
     let images = s.images.as_ref();
     let body = match &s.screen {
-        Screen::List => col()
+        Screen::List | Screen::Disk => col()
             .shrink()
             .min_h(0.0)
             .child(header(s, images))
             .children(notice(s, theme))
-            .child(list(s, theme, images)),
+            .child(tabs(s, theme))
+            .child(if s.screen == Screen::Disk {
+                disk::view(s, theme, images).key("disk")
+            } else {
+                list(s, theme, images).key("running")
+            }),
         Screen::Logs { name, text } => logs_view(s, name, text, theme),
         Screen::Configuration => configuration(s, theme),
         Screen::WhatsNew => whats_new_view(s, theme),
@@ -612,8 +658,10 @@ pub fn view(s: &Popover, cx: &mut Cx<Popover>) -> El {
         .clip_rounded(12.0)
         .child(body);
     let root = match s.screen {
+        // One height for both tabs, so switching keeps the window still.
+        Screen::List | Screen::Disk => root.h(MAX_HEIGHT).child(el().grow(1.0)),
         // Fits its content, keeping the footer at the bottom of the shortest popover.
-        Screen::List | Screen::Usage(_) => root
+        Screen::Usage(_) => root
             .min_h(MIN_HEIGHT)
             .max_h(MAX_HEIGHT)
             .child(el().grow(1.0)),
@@ -767,6 +815,58 @@ fn configuration_button(theme: Theme, images: Option<&ImageCache>) -> El {
     button
 }
 
+/// A bordered box inset from the window's edges, for an offer or a group
+/// of rows that belong together.
+fn card(theme: Theme) -> El {
+    col()
+        .mx(12.0)
+        .radius(8.0)
+        .fill(theme.card)
+        .border(1.0, theme.border)
+        .border_layout()
+}
+
+/// One of a few mutually exclusive choices, drawn as a pill.
+fn choice(key: &'static str, label: &'static str, active: bool, theme: Theme) -> El {
+    let t = text(label)
+        .key(key)
+        .role("tab")
+        .checked(active)
+        .font(font(11.0, 500.0))
+        .px(8.0)
+        .py(2.0)
+        .radius(6.0)
+        .cursor(Cursor::Pointer);
+    if active {
+        t.fill(theme.accent).color(theme.on_accent)
+    } else {
+        t.color(theme.muted).hover_fill(theme.hover)
+    }
+}
+
+/// Running and Disk, under the header.
+fn tabs(s: &Popover, theme: Theme) -> El {
+    row()
+        .key("tabs")
+        .px(12.0)
+        .py(8.0)
+        .gap(4.0)
+        .center_y()
+        .child(
+            choice("tab-running", "Running", s.screen == Screen::List, theme)
+                .on_press(|s: &mut Popover| s.set_screen(Screen::List)),
+        )
+        .child(
+            choice("tab-disk", "Disk", s.screen == Screen::Disk, theme).on_press(
+                |s: &mut Popover, tx: &mut Tx| {
+                    if s.screen != Screen::Disk {
+                        s.open_disk(tx)
+                    }
+                },
+            ),
+        )
+}
+
 fn onboarding_card(theme: Theme) -> El {
     let found = onboarding::detect();
     let names = found
@@ -774,16 +874,11 @@ fn onboarding_card(theme: Theme) -> El {
         .map(|h| h.name)
         .collect::<Vec<_>>()
         .join(" and ");
-    col()
+    card(theme)
         .key("onboarding")
-        .mx(12.0)
         .mt(12.0)
         .padding(12.0)
         .gap(8.0)
-        .radius(8.0)
-        .fill(theme.card)
-        .border(1.0, theme.border)
-        .border_layout()
         .child(
             text("Your agents start things. Pinch keeps count.")
                 .font(font(13.0, 600.0))
@@ -1866,7 +1961,13 @@ fn footer(s: &Popover) -> El {
         .px(16.0)
         .py(8.0)
         .child(actions)
-        .child(resources::indicators(&s.snapshot.system, theme))
+        .child(
+            row()
+                .center_y()
+                .gap(12.0)
+                .child(resources::disk_meter(&s.snapshot.disk, theme))
+                .child(resources::indicators(&s.snapshot.system, theme)),
+        )
 }
 
 // ---- small helpers --------------------------------------------------------
@@ -2089,13 +2190,12 @@ fn agent_group_label(group: &ProcessGroup, theme: Theme, images: Option<&ImageCa
     header
 }
 
-fn section_label(label: &'static str, theme: Theme) -> El {
-    row()
-        .center_y()
-        .px(16.0)
-        .pt(12.0)
-        .pb(4.0)
-        .child(text(label).font(mono(10.0, 600.0)).color(theme.faint))
+fn section_label(label: impl Into<String>, theme: Theme) -> El {
+    row().center_y().px(16.0).pt(12.0).pb(4.0).child(
+        text(label.into())
+            .font(mono(10.0, 600.0))
+            .color(theme.faint),
+    )
 }
 
 fn icon_button(
@@ -2346,6 +2446,27 @@ mod tests {
         assert_eq!(rt.state.screen, Screen::Configuration);
         tap(&mut rt, "configuration-back");
         assert_eq!(rt.state.screen, Screen::List);
+    }
+
+    #[test]
+    fn running_and_disk_are_tabs_and_the_disk_meter_opens_disk() {
+        let mut rt = runtime(Snapshot::default());
+        tap(&mut rt, "tab-disk");
+        assert_eq!(rt.state.screen, Screen::Disk);
+        tap(&mut rt, "tab-running");
+        assert_eq!(rt.state.screen, Screen::List);
+        tap(&mut rt, "meter-disk");
+        assert_eq!(rt.state.screen, Screen::Disk);
+    }
+
+    #[test]
+    fn configuration_returns_to_the_tab_it_opened_from() {
+        let mut rt = runtime(Snapshot::default());
+        tap(&mut rt, "tab-disk");
+        tap(&mut rt, "configuration");
+        assert_eq!(rt.state.screen, Screen::Configuration);
+        tap(&mut rt, "configuration-back");
+        assert_eq!(rt.state.screen, Screen::Disk);
     }
 
     #[test]
