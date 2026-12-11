@@ -8,6 +8,8 @@
 - Add a `pinch` Changeset for changes users should receive in a release. Skip
   it for internal refactors, tests, CI, and contributor docs that preserve app
   behavior. Run `pnpm changeset` and commit the generated `.changeset/*.md` file.
+  Users read it in the app: a title line and one short paragraph, as
+  `scripts/check_changesets.py` enforces.
   Use patch bumps for fixes. See [.changeset/README.md](.changeset/README.md).
 - Follow [engine ownership rules](DEVELOPMENT.md#engine-and-desktop-boundaries).
   Keep desktop/native imports in `crates/engine/src/desktop/`. The engine library

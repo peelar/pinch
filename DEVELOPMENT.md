@@ -394,6 +394,7 @@ copy can be dry; action labels and errors must remain literal.
 
 ```sh
 python3 scripts/check_architecture.py
+python3 scripts/check_changesets.py
 cargo check -p pinch-engine -p pinch-cli --no-default-features --locked
 cargo fmt --all -- --check
 cargo clippy --workspace --locked

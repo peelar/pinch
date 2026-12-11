@@ -30,6 +30,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check engine boundaries
         run: python3 scripts/check_architecture.py
+      - name: Check changesets
+        run: python3 scripts/check_changesets.py
       - name: Check release versions
         run: node scripts/sync-version.mjs --check
       - name: Build without desktop integration

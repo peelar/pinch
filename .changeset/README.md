@@ -7,6 +7,24 @@ contributor docs that preserve app behavior need none. Commits may be pushed
 straight to `main`. Pull requests run the **Require changeset** check, which the
 `skip changeset` label waives.
 
+The app shows changesets in **What's new** after an update, so write them for
+users, as a title and an optional description:
+
+```md
+---
+"pinch": minor
+---
+
+Stop a whole workload from the popover
+
+Stop ends the command and everything it started, forcing it after five seconds.
+```
+
+The title is one line of at most 60 characters with no closing period. The
+description is one paragraph of at most 280 characters, without lists,
+headings, or images. Inline `code` and **bold** are fine.
+`python3 scripts/check_changesets.py` enforces this in CI.
+
 Pinch has one product version across every Rust crate and
 the macOS app; the private root package exists only to drive Changesets.
 
