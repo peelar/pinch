@@ -1,5 +1,13 @@
 # pinch
 
+## 0.8.0
+
+### Minor Changes
+
+- 76042ed: See what changed after each update
+
+  After Pinch updates, the popover offers the release notes since you last looked. Configuration keeps them one click away, next to the installed version.
+
 ## 0.7.1
 
 ### Patch Changes
