@@ -1,150 +1,195 @@
-//! `pinch-ui`: the GPUI desktop app, prewarmed by the engine.
+//! `pinch-ui`: the Rune desktop app, prewarmed by the engine.
 //! The runtime stays ready between menu bar clicks.
 //! See DEVELOPMENT.md.
 
 mod icons;
-mod panel;
 mod process_list;
 mod resources;
 mod theme;
 mod view;
 
-use gpui::{
-    App, AppContext as _, Bounds, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, point, px, size,
-};
-use gpui_platform::application;
+use std::time::Duration;
 
-/// `--anchor x,y`: where the menu bar icon is (centre x, bottom y), in points
-/// from the top-left of the screen.
-fn parse_anchor() -> Option<(f32, f32)> {
-    let mut args = std::env::args().skip_while(|a| a != "--anchor");
-    args.next()?;
-    let value = args.next()?;
+use rune::{
+    Align, App, AppHandle, AppSpec, DisplayTarget, ImageCache, Key, KeyEvent, OverlayPlacement,
+    ScreenEdge, Tx, WindowOptions,
+};
+use view::{Mode, Popover};
+
+/// `x,y`: where the menu bar icon is (centre x, bottom y), in points from the
+/// top-left of the screen.
+fn parse_point(value: &str) -> Option<(f32, f32)> {
     let (x, y) = value.split_once(',')?;
     Some((x.parse().ok()?, y.parse().ok()?))
 }
 
 fn main() {
-    let anchor = parse_anchor();
-    let resident = std::env::args().any(|a| a == "--resident");
-    let initial = (!resident).then(view::fetch);
-    let app = application().with_assets(icons::Assets);
-    app.run(move |cx: &mut App| {
-        if !resident {
-            open(anchor, initial.unwrap(), true, cx);
-            return;
+    // Start Metal device and shader setup on its own thread while the first
+    // snapshot is fetched.
+    rune::prewarm_gpu();
+    let args: Vec<String> = std::env::args().collect();
+    let flag = |name: &str| args.iter().any(|a| a == name);
+    let mode = if flag("--resident") {
+        Mode::Resident
+    } else if flag("--dev") {
+        Mode::Dev
+    } else {
+        Mode::Standalone
+    };
+    let anchor = args
+        .iter()
+        .skip_while(|a| *a != "--anchor")
+        .nth(1)
+        .and_then(|v| parse_point(v));
+
+    // The resident panel starts empty and fills from its first poll; others
+    // open with data.
+    let initial = if mode == Mode::Resident {
+        view::Snapshot {
+            loading: true,
+            ..Default::default()
         }
-        let (tx, rx) = async_channel::unbounded();
-        std::thread::spawn(move || {
-            use std::io::BufRead as _;
-            for line in std::io::stdin().lock().lines() {
-                let Ok(line) = line else { break };
-                if tx.send_blocking(line).is_err() {
-                    break;
-                }
-            }
-        });
-        // One hidden panel for the life of the process. It refreshes its own
-        // snapshot every second, so it is current whenever it is shown.
-        let popover = open(None, view::cached(), false, cx);
-        cx.spawn(async move |cx| {
-            loop {
-                match rx.recv().await {
-                    Ok(line) => {
-                        // `toggle` comes from the menu bar icon, `show` from
-                        // notifications and first launch; either may carry `x,y`.
-                        let (verb, rest) = line.split_once(' ').unwrap_or((line.as_str(), ""));
-                        let show_only = verb == "show";
-                        let anchor = rest
-                            .split_once(',')
-                            .and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)));
-                        cx.update(|cx| {
-                            let _ = popover.update(cx, |this, window, cx| {
-                                if panel::is_visible(window) {
-                                    // Close only a popover the user is using;
-                                    // otherwise bring it forward again.
-                                    if window.is_window_active() && !show_only {
-                                        panel::hide(window);
-                                        return;
-                                    }
-                                } else if !show_only && view::recently_closed() {
-                                    // The click that blurred and closed it: stay closed.
-                                    return;
-                                }
-                                this.reopen(window, cx);
-                                panel::show(window, anchor);
-                            });
-                        });
-                    }
-                    Err(_) => {
-                        cx.update(|cx| cx.quit());
-                        break;
-                    }
-                }
-            }
-        })
-        .detach();
+    } else {
+        view::fetch(mode)
+    };
+
+    let spec = AppSpec::<Popover> {
+        setup: Some(|s, waker| s.images = Some(ImageCache::new(waker))),
+        on_key: Some(on_key),
+        // San Francisco, as AppKit uses, and Menlo for numbers and logs.
+        families: ("System Font", "Menlo"),
+        ..AppSpec::new("Pinch", (view::WIDTH, 400.0), || unreachable!(), view::view)
+    };
+    let options = match mode {
+        // A non-activating panel takes keyboard focus without making
+        // pinch-ui the active app, so opening never depends on macOS agreeing
+        // to hand activation over from pinchd.
+        Mode::Resident => WindowOptions::launcher_panel(),
+        Mode::Dev | Mode::Standalone => WindowOptions::default()
+            .borderless(true)
+            .transparent(true)
+            .resizable(false),
+    }
+    .min_size((0.0, 0.0))
+    .macos(|m| m.shadow(true).corner_radius(12.0));
+
+    let app = App::new(spec)
+        .window_options(options)
+        .fit_content_height()
+        .on_focus(on_focus);
+    let app = if mode == Mode::Resident {
+        app.windowless()
+    } else {
+        app
+    };
+    let handle = app.handle();
+    let state_handle = handle.clone();
+    let app = app.init(move || {
+        let mut popover = Popover::new(mode, initial);
+        popover.handle = Some(state_handle);
+        popover
+    });
+
+    poll(handle.clone(), mode);
+    if mode == Mode::Resident {
+        listen(handle.clone());
+    } else if let Some(anchor) = anchor {
+        place(&handle, anchor);
+    }
+    app.run();
+}
+
+/// The engine samples system metrics even while the popover is closed. Poll
+/// its cached snapshot and the open log once a second.
+fn poll(handle: AppHandle<Popover>, mode: Mode) {
+    std::thread::spawn(move || {
+        let logs_for = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let shared = logs_for.clone();
+        handle.update(move |s, _| s.logs_for = shared);
+        loop {
+            let name = logs_for.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let snapshot = view::fetch(mode);
+            let logs = name.and_then(|name| view::fetch_logs(&name));
+            let panel = handle.clone();
+            // A hidden panel takes the data without re-rendering; showing it
+            // commits a frame anyway.
+            handle.update_if(move |s, _| {
+                s.apply(snapshot, logs);
+                mode != Mode::Resident || panel.is_visible()
+            });
+            std::thread::sleep(Duration::from_secs(1));
+        }
     });
 }
 
-fn open(
-    anchor: Option<(f32, f32)>,
-    initial: view::Snapshot,
-    show: bool,
-    cx: &mut App,
-) -> gpui::WindowHandle<view::Popover> {
-    let resident = std::env::args().any(|a| a == "--resident");
-    let height = view::height_for(&initial);
-    let window_size = size(px(view::WIDTH), px(height));
-    let bounds = match anchor {
-        Some((x, y)) => {
-            let screen_width = cx
-                .primary_display()
-                .map_or(1440.0, |d| f32::from(d.bounds().size.width));
-            let left = (x - view::WIDTH / 2.0).clamp(8.0, screen_width - view::WIDTH - 8.0);
-            Bounds::new(point(px(left), px(y + 6.0)), window_size)
+/// `toggle` comes from the menu bar icon, `show` from notifications and first
+/// launch; either may carry `x,y`. Closing stdin quits.
+fn listen(handle: AppHandle<Popover>) {
+    std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            let (verb, rest) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+            let show_only = verb == "show";
+            let anchor = parse_point(rest);
+            let panel = handle.clone();
+            handle.update(move |s, tx| {
+                if panel.is_visible() {
+                    // Close only a popover the user is using; otherwise
+                    // bring it forward again.
+                    if s.focused && !show_only {
+                        panel.hide();
+                        return;
+                    }
+                } else if !show_only && s.recently_closed() {
+                    // The click that blurred and closed it: stay closed.
+                    return;
+                }
+                s.reopen();
+                match anchor {
+                    Some(anchor) => place(&panel, anchor),
+                    None => tx.center_window(),
+                }
+                panel.show();
+            });
         }
-        None => Bounds::centered(None, window_size, cx),
-    };
-
-    let handle = cx
-        .open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                // No titlebar: a titled, full-size-content window with
-                // native rounded corners and desktop vibrancy behind it.
-                titlebar: None,
-                window_background: WindowBackgroundAppearance::Blurred,
-                // From the menu bar, a non-activating panel takes keyboard
-                // focus without making pinch-ui the active app, so opening
-                // never depends on macOS agreeing to hand activation over
-                // from pinchd. Previews stay ordinary windows.
-                kind: if resident {
-                    WindowKind::PopUp
-                } else {
-                    WindowKind::Normal
-                },
-                is_resizable: false,
-                is_movable: false,
-                is_minimizable: false,
-                focus: show,
-                show,
-                ..Default::default()
-            },
-            |window, cx| cx.new(|cx| view::Popover::new(initial, window, cx)),
-        )
-        .unwrap();
-    if show && !resident {
-        activate();
-    }
-    handle
+        handle.quit();
+    });
 }
 
-/// Bring a preview window forward. GPUI's `activate` uses
-/// `activateIgnoringOtherApps`, which macOS 14+ ignores.
-fn activate() {
-    if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
-        objc2_app_kit::NSApplication::sharedApplication(mtm).activate();
+/// Under the menu bar icon, kept 8 points inside the screen.
+fn place(handle: &AppHandle<Popover>, (x, y): (f32, f32)) {
+    let left = (x - view::WIDTH / 2.0).clamp(8.0, screen_width() - view::WIDTH - 8.0);
+    handle.place(
+        DisplayTarget::Primary,
+        OverlayPlacement::Edge {
+            edge: ScreenEdge::Top,
+            margin: y + 6.0,
+            align: Align::Start,
+            inset: left,
+        },
+    );
+}
+
+fn screen_width() -> f32 {
+    objc2_foundation::MainThreadMarker::new()
+        .and_then(|mtm| objc2_app_kit::NSScreen::screens(mtm).firstObject())
+        .map_or(1440.0, |s| s.frame().size.width as f32)
+}
+
+/// Close on blur, except when the development preview is beside an editor.
+fn on_focus(s: &mut Popover, focused: bool, tx: &mut Tx) {
+    let was_focused = s.focused;
+    s.focused = focused;
+    if !focused && was_focused && s.mode != Mode::Dev {
+        s.dismiss(tx);
     }
+}
+
+fn on_key(s: &mut Popover, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if event.key == Key::Escape {
+        s.escape(tx);
+        return true;
+    }
+    false
 }

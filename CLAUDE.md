@@ -5,10 +5,11 @@ workflows. Keep it current when those change.
 
 - Rust workspace, edition 2024. Crates live in `crates/`; shared deps go in
   `[workspace.dependencies]`.
-- GPUI comes from Zeron's fork `zeronsh/zui`, pinned to the same rev Zeron uses.
-  Don't bump it casually. When building UI, port from Zeron
-  (`/tmp/zeron-src/zeron` or github.com/zeronsh/zeron, MIT) before writing from
-  scratch, and never use Zed's GPL crates.
+- The UI is built with Rune (github.com/anomalyco/rune, MIT), pinned to a `dev`
+  rev. Bump `rune` and every `[patch.crates-io]` entry in the root `Cargo.toml`
+  together, at one rev. Start from Rune's examples and `crates/rune/README.md`
+  before writing UI from scratch, and check UI changes headlessly
+  (`pinch-ui --dev --snap out.png`, see DEVELOPMENT.md).
 - The owner is new to Rust: briefly explain non-obvious Rust choices
   (ownership, lifetimes, async, unsafe/objc2) in PR descriptions or chat,
   not in code comments.
