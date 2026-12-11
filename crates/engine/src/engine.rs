@@ -19,11 +19,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use pinch_client::{home, logs_dir, now_ms, project_root};
 use pinch_proto::{
     AppUsage, Close, Decision, DecisionAnswer, JobRun, Metrics, Origin, ProcessId, ProcessInfo,
-    ProcessKind, Settings, Spawn, Status, SystemMetrics,
+    ProcessKind, Settings, Spawn, Status, StoppedWorkload, Strain, SystemMetrics, Workload,
 };
 use serde::{Deserialize, Serialize};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
+use crate::workloads::{self, StrainTracker};
 use crate::{discovery, usage};
 
 pub struct Config {
@@ -46,17 +47,33 @@ impl Config {
 /// Callbacks to consumers of engine decisions. They are invoked while the registry lock
 /// is held, so they must only enqueue work.
 type DecisionsChanged = Box<dyn Fn(&[Decision]) + Send + Sync>;
+type StrainChanged = Box<dyn Fn(Option<Strain>) + Send + Sync>;
 
 pub struct Hooks {
     pub decisions_changed: DecisionsChanged,
+    pub strain_changed: StrainChanged,
 }
 
 impl Default for Hooks {
     fn default() -> Self {
         Self {
             decisions_changed: Box::new(|_| {}),
+            strain_changed: Box::new(|_| {}),
         }
     }
+}
+
+/// Everything a client's snapshot shows, read under one lock.
+pub struct Snapshot {
+    pub processes: Vec<ProcessInfo>,
+    pub decisions: Vec<Decision>,
+    pub system: SystemMetrics,
+    pub apps: Vec<AppUsage>,
+    pub job_runs: Vec<JobRun>,
+    pub settings: Settings,
+    pub workloads: Vec<Workload>,
+    pub strain: Option<Strain>,
+    pub stopped_workloads: Vec<StoppedWorkload>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -84,6 +101,10 @@ struct Inner {
     apps: Vec<AppUsage>,
     job_runs: Vec<JobRun>,
     settings: Settings,
+    /// The heaviest workloads from the last sample, and their process groups.
+    workloads: Vec<(Workload, Vec<workloads::Group>)>,
+    strain: Option<Strain>,
+    stopped_workloads: Vec<StoppedWorkload>,
     counter: u64,
     last_decisions: Vec<String>,
     last_activity_saved_ms: u64,
@@ -97,6 +118,16 @@ struct Sampler {
     system_sampled_at: Option<Instant>,
     /// Process trees of servers the list already shows, from the last tick.
     server_pids: HashSet<u32>,
+    strain: StrainTracker,
+    /// Each workload by its root process group, from when it was first seen.
+    workloads: HashMap<u32, Known>,
+}
+
+/// What a workload keeps from when Pinch first saw it.
+struct Known {
+    id: String,
+    /// Learned while its parents were alive.
+    started_by: Option<String>,
 }
 
 pub struct Engine {
@@ -183,6 +214,8 @@ impl Engine {
             cpu_totals: HashMap::new(),
             system_sampled_at: None,
             server_pids: HashSet::new(),
+            strain: StrainTracker::default(),
+            workloads: HashMap::new(),
         };
         let inner = Inner {
             entries,
@@ -198,6 +231,12 @@ impl Engine {
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or_default(),
             settings: fs::read(settings_path())
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default(),
+            workloads: Vec::new(),
+            strain: None,
+            stopped_workloads: fs::read(stopped_workloads_path())
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or_default(),
@@ -269,16 +308,7 @@ impl Engine {
         self.spawn_locked(&mut inner, spawn)
     }
 
-    pub fn snapshot(
-        &self,
-    ) -> (
-        Vec<ProcessInfo>,
-        Vec<Decision>,
-        SystemMetrics,
-        Vec<AppUsage>,
-        Vec<JobRun>,
-        Settings,
-    ) {
+    pub fn snapshot(&self) -> Snapshot {
         let inner = self.lock();
         let mut processes: Vec<ProcessInfo> =
             inner.entries.iter().map(|e| e.info.clone()).collect();
@@ -286,14 +316,23 @@ impl Engine {
             p.recognized = p.app.is_some() || inner.recognized_processes.contains(&p.id);
             p
         }));
-        (
+        let day_ago = now_ms().saturating_sub(24 * 60 * 60 * 1000);
+        Snapshot {
             processes,
-            inner.decisions.clone(),
-            inner.system_metrics,
-            inner.apps.clone(),
-            inner.job_runs.clone(),
-            inner.settings,
-        )
+            decisions: inner.decisions.clone(),
+            system: inner.system_metrics,
+            apps: inner.apps.clone(),
+            job_runs: inner.job_runs.clone(),
+            settings: inner.settings,
+            workloads: inner.workloads.iter().map(|(w, _)| w.clone()).collect(),
+            strain: inner.strain,
+            stopped_workloads: inner
+                .stopped_workloads
+                .iter()
+                .filter(|s| s.stopped_at_ms >= day_ago)
+                .cloned()
+                .collect(),
+        }
     }
 
     pub fn set_settings(&self, settings: Settings) -> Result<()> {
@@ -426,6 +465,62 @@ impl Engine {
             return Err(std::io::Error::last_os_error().into());
         }
         Ok(())
+    }
+
+    /// Stop a listed workload, whoever started it: SIGTERM each of its process
+    /// groups, then SIGKILL what is left after five seconds. Each group must
+    /// still be the one that was measured.
+    pub fn stop_workload(&self, id: &str) -> Result<Workload> {
+        let mut inner = self.lock();
+        let (workload, groups) = inner
+            .workloads
+            .iter()
+            .find(|(w, _)| w.id == id)
+            .cloned()
+            .ok_or_else(|| anyhow!("that workload is no longer listed; refresh and try again"))?;
+        // SAFETY: getpgrp has no preconditions.
+        let own_group = unsafe { libc::getpgrp() } as u32;
+        if groups.iter().any(|g| g.pgid <= 1 || g.pgid == own_group) {
+            bail!("refusing to stop Pinch or the system");
+        }
+        // A process group id is reused only once the group is empty, so a
+        // group is the same one while any process measured in it remains.
+        let current: Vec<u32> = groups
+            .iter()
+            .filter(|g| {
+                usage::group_members(g.pgid)
+                    .iter()
+                    .any(|member| g.members.contains(member))
+            })
+            .map(|g| g.pgid)
+            .collect();
+        if current.first() != groups.first().map(|g| &g.pgid) {
+            bail!(
+                "{} has already exited or changed; refresh and try again",
+                workload.name
+            );
+        }
+        if let Some(process) = &workload.process
+            && let Some(entry) = inner.entries.iter_mut().find(|e| &e.info.id == process)
+        {
+            entry.info.status = Status::Exited { code: None };
+            entry.info.ports.clear();
+            entry.info.metrics = None;
+            drop_decisions_for(&mut inner, process);
+            sync_attention(&self.hooks, &mut inner);
+            save(&inner);
+        }
+        terminate_groups(current);
+        let stopped = StoppedWorkload {
+            workload: workload.clone(),
+            stopped_at_ms: now_ms(),
+            strain: inner.strain.map(|s| s.cause),
+        };
+        inner.stopped_workloads.insert(0, stopped);
+        inner.stopped_workloads.truncate(MAX_STOPPED_WORKLOADS);
+        save_stopped_workloads(&inner.stopped_workloads);
+        inner.workloads.retain(|(w, _)| w.id != id);
+        Ok(workload)
     }
 
     pub fn clear(&self, target: &str) -> Result<()> {
@@ -701,14 +796,68 @@ impl Engine {
             .map(|(pid, _)| *pid)
             .collect();
         sampler.cpu_totals = cpu_totals;
+        let now = now_ms();
+        let strain = sampler.strain.update(&system_metrics, now);
         let sys = &sampler.sys;
         let children = children_map(sys);
-        let apps = usage::top_apps(sys, &cpu_advanced, &sampler.server_pids);
+        let memory: HashMap<u32, u64> = sys
+            .processes()
+            .iter()
+            .map(|(pid, process)| {
+                let pid = pid.as_u32();
+                (
+                    pid,
+                    usage::footprint(pid).unwrap_or_else(|| process.memory()),
+                )
+            })
+            .collect();
+        let found = find_workloads(sys, &cpu_advanced, &memory);
+        let mut skip: HashSet<u32> = found.iter().flat_map(|w| w.pids.clone()).collect();
+        skip.extend(&sampler.server_pids);
+        let apps = usage::top_apps(sys, &cpu_advanced, &memory, &skip);
+        // Remember each workload from when Pinch first saw it, so it keeps
+        // its id and starter after the shell that started it exits.
+        let known = &mut sampler.workloads;
+        let roots: HashSet<u32> = found.iter().map(|w| w.groups[0].pgid).collect();
+        known.retain(|pgid, _| roots.contains(pgid));
+        for workload in &found {
+            let root = &workload.groups[0];
+            known.entry(root.pgid).or_insert_with(|| Known {
+                id: format!("w:{}:{}", root.pgid, root.members[0].1),
+                started_by: workload_starter(sys, workload.origin),
+            });
+        }
+        let mut workloads: Vec<(Workload, Vec<workloads::Group>)> = heaviest(&found)
+            .into_iter()
+            .map(|w| {
+                let known = &known[&w.groups[0].pgid];
+                (
+                    describe_workload(sys, w, known.id.clone(), known.started_by.clone()),
+                    w.groups.clone(),
+                )
+            })
+            .collect();
 
         let mut inner = self.lock();
         inner.system_metrics = system_metrics;
         inner.apps = apps;
-        let now = now_ms();
+        // Workloads started through Pinch take its name and attribution.
+        for (workload, groups) in &mut workloads {
+            if let Some(entry) = inner.entries.iter().find(|e| {
+                e.info.status.is_alive() && e.info.pid.is_some_and(|pid| pid == groups[0].pgid)
+            }) {
+                workload.process = Some(entry.info.id.clone());
+                workload.name = entry.info.name.clone();
+                if let Some(agent) = &entry.info.agent {
+                    workload.started_by = Some(agent.harness.label().to_string());
+                }
+            }
+        }
+        inner.workloads = workloads;
+        if inner.strain != strain {
+            inner.strain = strain;
+            (self.hooks.strain_changed)(strain);
+        }
         let mut managed_pids: HashSet<u32> = HashSet::new();
         let mut changed = false;
         let mut activity_changed = false;
@@ -983,6 +1132,163 @@ fn memory_estimate(metrics: Option<Metrics>) -> String {
     }
 }
 
+/// How many workloads to keep, by CPU and by memory each.
+const WORKLOAD_LIMIT: usize = 12;
+const MAX_STOPPED_WORKLOADS: usize = 20;
+
+fn find_workloads(
+    sys: &System,
+    cpu_advanced: &HashSet<u32>,
+    memory: &HashMap<u32, u64>,
+) -> Vec<workloads::Found> {
+    // SAFETY: getuid and getpgrp have no preconditions.
+    let (uid, own_group) = unsafe { (libc::getuid(), libc::getpgrp() as u32) };
+    let names: Vec<(u32, String, Option<String>, bool)> = sys
+        .processes()
+        .iter()
+        .map(|(pid, p)| {
+            let name = p.name().to_string_lossy().into_owned();
+            let command: Vec<String> = p
+                .cmd()
+                .iter()
+                .take(2)
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let agent = workloads::agent_label(&name, &command).is_some();
+            (
+                pid.as_u32(),
+                name,
+                p.exe().map(|e| e.to_string_lossy().into_owned()),
+                agent,
+            )
+        })
+        .collect();
+    let procs: Vec<workloads::Proc> = names
+        .iter()
+        .filter_map(|(pid, name, exe, agent)| {
+            let process = sys.process(Pid::from_u32(*pid))?;
+            let info = usage::bsd_info(*pid)?;
+            Some(workloads::Proc {
+                pid: *pid,
+                parent: process.parent().map(|p| p.as_u32()),
+                pgid: info.pgid,
+                mine: info.uid == uid,
+                name,
+                exe: exe.as_deref(),
+                agent: *agent,
+                started_at_s: process.start_time(),
+                cpu_percent: if cpu_advanced.contains(pid) {
+                    process.cpu_usage()
+                } else {
+                    0.0
+                },
+                memory_bytes: memory.get(pid).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+    workloads::find(&procs, own_group)
+}
+
+/// The heaviest workloads by memory and by CPU.
+fn heaviest(found: &[workloads::Found]) -> Vec<&workloads::Found> {
+    let mut by_memory: Vec<&workloads::Found> = found.iter().collect();
+    by_memory.sort_by_key(|w| std::cmp::Reverse(w.memory_bytes));
+    let mut by_cpu: Vec<&workloads::Found> = found.iter().filter(|w| w.cpu_percent > 0.0).collect();
+    by_cpu.sort_by(|a, b| b.cpu_percent.total_cmp(&a.cpu_percent));
+    let mut keep: Vec<&workloads::Found> = by_memory.into_iter().take(WORKLOAD_LIMIT).collect();
+    for w in by_cpu.into_iter().take(WORKLOAD_LIMIT) {
+        if !keep.iter().any(|k| std::ptr::eq(*k, w)) {
+            keep.push(w);
+        }
+    }
+    keep
+}
+
+/// The agent a workload ran under, or else the app: walk up from the process
+/// that started it.
+fn workload_starter(sys: &System, origin: u32) -> Option<String> {
+    let mut current = sys.process(Pid::from_u32(origin))?.parent();
+    let mut app = None;
+    for _ in 0..64 {
+        let Some(pid) = current.filter(|p| p.as_u32() > 1) else {
+            break;
+        };
+        let process = sys.process(pid)?;
+        let command: Vec<String> = process
+            .cmd()
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        if let Some(agent) = workloads::agent_label(&process.name().to_string_lossy(), &command) {
+            return Some(agent.to_string());
+        }
+        if app.is_none() {
+            app = process
+                .exe()
+                .and_then(|e| program_app(&e.to_string_lossy()))
+                .map(|bundle| pinch_proto::app_name(&bundle).to_string());
+        }
+        current = process.parent().filter(|parent| *parent != pid);
+    }
+    app
+}
+
+fn describe_workload(
+    sys: &System,
+    found: &workloads::Found,
+    id: String,
+    started_by: Option<String>,
+) -> Workload {
+    let process = sys.process(Pid::from_u32(found.representative));
+    let command: Vec<String> = process
+        .map(|p| {
+            p.cmd()
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let fallback = process.map_or_else(String::new, |p| p.name().to_string_lossy().into_owned());
+    let cwd = process
+        .and_then(|p| p.cwd())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (repo, branch) = if cwd.is_empty() {
+        (None, None)
+    } else {
+        find_repo(Path::new(&cwd))
+    };
+    let project = repo
+        .as_deref()
+        .and_then(project_root)
+        .map(|p| p.to_string_lossy().into_owned());
+    Workload {
+        id,
+        name: workloads::command_name(&command, &fallback),
+        command,
+        cwd,
+        repo: repo.map(|r| r.to_string_lossy().into_owned()),
+        project,
+        branch,
+        started_by,
+        process: None,
+        process_count: found.pids.len() as u32,
+        cpu_percent: found.cpu_percent,
+        memory_bytes: found.memory_bytes,
+        started_at_ms: found.started_at_s * 1000,
+    }
+}
+
+fn stopped_workloads_path() -> PathBuf {
+    home().join("stopped-workloads.json")
+}
+
+fn save_stopped_workloads(stopped: &[StoppedWorkload]) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(stopped) {
+        let _ = fs::write(stopped_workloads_path(), bytes);
+    }
+}
+
 fn state_path() -> PathBuf {
     home().join("state.json")
 }
@@ -1247,18 +1553,33 @@ fn pid_alive(pid: u32) -> bool {
 
 /// SIGTERM the whole process group, and SIGKILL it if it hasn't gone in 5s.
 fn terminate_group(pid: u32) {
-    // SAFETY: plain signal delivery to a group we created with setsid.
-    unsafe { libc::killpg(pid as i32, libc::SIGTERM) };
+    terminate_groups(vec![pid]);
+}
+
+/// SIGTERM process groups, and SIGKILL those still present after 5s.
+fn terminate_groups(groups: Vec<u32>) {
+    for pgid in &groups {
+        // SAFETY: plain signal delivery to a verified process group.
+        unsafe { libc::killpg(*pgid as i32, libc::SIGTERM) };
+    }
     std::thread::spawn(move || {
+        let present = |pgid: &u32| group_alive(*pgid);
         for _ in 0..100 {
             std::thread::sleep(Duration::from_millis(50));
-            if !pid_alive(pid) {
+            if !groups.iter().any(present) {
                 return;
             }
         }
-        // SAFETY: as above; the process ignored SIGTERM for 5s.
-        unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
+        for pgid in groups.iter().filter(|g| present(g)) {
+            // SAFETY: as above; the group ignored SIGTERM for 5s.
+            unsafe { libc::killpg(*pgid as i32, libc::SIGKILL) };
+        }
     });
+}
+
+fn group_alive(pgid: u32) -> bool {
+    // SAFETY: signal 0 only checks that the group has a process we may signal.
+    unsafe { libc::killpg(pgid as i32, 0) == 0 }
 }
 
 fn tail_lines(path: &Path, n: usize) -> std::io::Result<String> {
@@ -1328,7 +1649,7 @@ fn owning_app(executable: Option<&str>, parent: Option<&str>, in_repo: bool) -> 
 
 /// The app a program path belongs to. Xcode's developer tools, which include
 /// `/usr/bin/python3`, belong to no app: a server they run is not Xcode's.
-fn program_app(path: &str) -> Option<String> {
+pub(crate) fn program_app(path: &str) -> Option<String> {
     if path.contains(".app/Contents/Developer/") {
         return None;
     }
@@ -1371,6 +1692,9 @@ mod identity_tests {
                 apps: Vec::new(),
                 job_runs: Vec::new(),
                 settings: Settings::default(),
+                workloads: Vec::new(),
+                strain: None,
+                stopped_workloads: Vec::new(),
                 counter: 0,
                 last_decisions: Vec::new(),
                 last_activity_saved_ms: 0,
@@ -1380,13 +1704,13 @@ mod identity_tests {
                 cpu_totals: HashMap::new(),
                 system_sampled_at: None,
                 server_pids: HashSet::new(),
+                strain: StrainTracker::default(),
+                workloads: HashMap::new(),
             }),
             cfg: Config {
                 stale_after: Duration::from_secs(3600),
             },
-            hooks: Hooks {
-                decisions_changed: Box::new(|_| {}),
-            },
+            hooks: Hooks::default(),
         };
         for target in ["node:3000", "pid:999999:123", "3000"] {
             assert!(
@@ -1397,12 +1721,12 @@ mod identity_tests {
                     .contains("read-only")
             );
         }
-        let confirmed = engine.snapshot().0[0].clone();
+        let confirmed = engine.snapshot().processes[0].clone();
         assert!(engine.stop_discovered(&confirmed).is_err());
         let mut wrong_id = confirmed;
         wrong_id.id = ProcessId("node:3000".into());
         assert!(engine.stop_discovered(&wrong_id).is_err());
-        assert_eq!(engine.snapshot().0.len(), 1);
+        assert_eq!(engine.snapshot().processes.len(), 1);
 
         let mut child = Command::new("sleep").arg("60").spawn().unwrap();
         let pid = child.id();
@@ -1413,7 +1737,7 @@ mod identity_tests {
             refresh_kind(),
         );
         let live = sys.process(Pid::from_u32(pid)).unwrap();
-        let mut reviewed = engine.snapshot().0[0].clone();
+        let mut reviewed = engine.snapshot().processes[0].clone();
         reviewed.id = ProcessId(format!("pid:{pid}:{}", live.start_time()));
         reviewed.pid = Some(pid);
         reviewed.started_at_ms = live.start_time() * 1000;
@@ -1472,6 +1796,9 @@ mod identity_tests {
                 apps: Vec::new(),
                 job_runs: Vec::new(),
                 settings: Settings::default(),
+                workloads: Vec::new(),
+                strain: None,
+                stopped_workloads: Vec::new(),
                 counter: 0,
                 last_decisions: Vec::new(),
                 last_activity_saved_ms: 0,
@@ -1481,6 +1808,8 @@ mod identity_tests {
                 cpu_totals: HashMap::new(),
                 system_sampled_at: None,
                 server_pids: HashSet::new(),
+                strain: StrainTracker::default(),
+                workloads: HashMap::new(),
             }),
             cfg: Config {
                 stale_after: Duration::from_secs(3600),
@@ -1547,7 +1876,7 @@ mod identity_tests {
         let engine = engine_with(vec![scratch.clone(), project.clone()], path.clone());
         engine.recognize(&project).unwrap();
         engine.recognize(&project).unwrap();
-        let snapshot = engine.snapshot().0;
+        let snapshot = engine.snapshot().processes;
         assert!(snapshot[1].recognized);
         assert!(
             !snapshot[0].recognized,
@@ -1558,9 +1887,9 @@ mod identity_tests {
         restarted.id = ProcessId("pid:3000:2".into());
         let restored = engine_with(vec![scratch.clone(), restarted], path.clone());
         restored.lock().recognized_processes = load_recognized(&path);
-        assert!(!restored.snapshot().0[1].recognized);
+        assert!(!restored.snapshot().processes[1].recognized);
         engine.unrecognize(&project).unwrap();
-        assert!(!engine.snapshot().0[1].recognized);
+        assert!(!engine.snapshot().processes[1].recognized);
         assert!(load_recognized(&path).is_empty());
         let missing = discovered(9999, "/node", ghostty, None);
         assert!(engine.recognize(&missing).is_err());

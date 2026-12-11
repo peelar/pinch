@@ -93,16 +93,19 @@ fn dispatch(
                 process: engine.run(spawn)?,
             },
             Request::Snapshot => {
-                let (processes, decisions, system, apps, job_runs, settings) = engine.snapshot();
+                let snapshot = engine.snapshot();
                 Response::Snapshot {
-                    processes,
-                    decisions,
-                    system,
+                    processes: snapshot.processes,
+                    decisions: snapshot.decisions,
+                    system: snapshot.system,
                     notifications: notifications(),
                     updates: (updates.status)(),
-                    apps,
-                    job_runs,
-                    settings,
+                    apps: snapshot.apps,
+                    job_runs: snapshot.job_runs,
+                    settings: snapshot.settings,
+                    workloads: snapshot.workloads,
+                    strain: snapshot.strain,
+                    stopped_workloads: snapshot.stopped_workloads,
                 }
             }
             Request::CheckForUpdates => {
@@ -125,6 +128,10 @@ fn dispatch(
             },
             Request::TerminateApp { pid, started_at_s } => {
                 engine.terminate_app(pid, started_at_s)?;
+                Response::Ok
+            }
+            Request::StopWorkload { id } => {
+                engine.stop_workload(&id)?;
                 Response::Ok
             }
             Request::Recognize { process } => {

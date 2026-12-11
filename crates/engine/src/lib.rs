@@ -5,10 +5,11 @@ mod engine;
 mod server;
 mod updates;
 mod usage;
+mod workloads;
 
 pub use updates::UpdateService;
 
-pub use engine::{Config, Engine, Hooks};
+pub use engine::{Config, Engine, Hooks, Snapshot};
 
 use std::sync::Arc;
 use std::time::Duration;

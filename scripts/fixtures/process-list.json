@@ -319,15 +319,6 @@
         "instance": null
       },
       {
-        "name": "node",
-        "app_bundle": null,
-        "process_count": 7,
-        "cpu_percent": 96.0,
-        "memory_bytes": 1395864371,
-        "close": null,
-        "instance": null
-      },
-      {
         "name": "WindowServer",
         "app_bundle": null,
         "process_count": 1,
@@ -363,12 +354,87 @@
         "close": null,
         "instance": null
       }
-    ]
+    ],
+    "workloads": [
+      {
+        "id": "w:41006:1799998800",
+        "name": "e2e",
+        "command": [
+          "pnpm",
+          "test:e2e"
+        ],
+        "cwd": "/workspaces/storefront",
+        "repo": "/workspaces/storefront",
+        "branch": "main",
+        "started_by": "Codex",
+        "process": "fixture-e2e",
+        "process_count": 14,
+        "cpu_percent": 312.0,
+        "memory_bytes": 5368709120,
+        "started_at_ms": 1799998800000
+      },
+      {
+        "id": "w:52010:1799999400",
+        "name": "playwright test --workers 8",
+        "command": [
+          "node",
+          "/workspaces/website/node_modules/.bin/playwright",
+          "test",
+          "--workers",
+          "8"
+        ],
+        "cwd": "/workspaces/website",
+        "repo": "/workspaces/website",
+        "branch": "checkout-flow",
+        "started_by": "Claude Code",
+        "process": null,
+        "process_count": 11,
+        "cpu_percent": 268.0,
+        "memory_bytes": 3649044480,
+        "started_at_ms": 1799999400000
+      },
+      {
+        "id": "w:53100:1799999700",
+        "name": "cargo build --release",
+        "command": [
+          "cargo",
+          "build",
+          "--release"
+        ],
+        "cwd": "/workspaces/engine",
+        "repo": "/workspaces/engine",
+        "branch": "main",
+        "started_by": "Ghostty",
+        "process": null,
+        "process_count": 6,
+        "cpu_percent": 184.0,
+        "memory_bytes": 2254438400,
+        "started_at_ms": 1799999700000
+      },
+      {
+        "id": "w:54200:1799990000",
+        "name": "claude",
+        "command": [
+          "claude"
+        ],
+        "cwd": "/workspaces/website",
+        "repo": "/workspaces/website",
+        "branch": "checkout-flow",
+        "started_by": "T3 Code",
+        "process": null,
+        "process_count": 2,
+        "cpu_percent": 3.0,
+        "memory_bytes": 325058560,
+        "started_at_ms": 1799990000000
+      }
+    ],
+    "strain": null,
+    "stopped_workloads": []
   },
   "logs": {
-    "docs": "> docs@1.0.0 dev\n> vite --port 3001\n\n  VITE ready in 180 ms\n  ➜  Local: http://localhost:3001/\n",
-    "web": "> storefront@1.0.0 dev\n> vite\n\n  VITE ready in 240 ms\n  ➜  Local: http://localhost:3000/\n",
-    "e2e": "> storefront@1.0.0 test:e2e\n> playwright test\n\nRunning 148 tests using 4 workers\n  ✓  1 checkout.spec.ts:12 › pays with card (8.1s)\n"
+    "docs": "> docs@1.0.0 dev\n> vite --port 3001\n\n  VITE ready in 180 ms\n  \u279c  Local: http://localhost:3001/\n",
+    "web": "> storefront@1.0.0 dev\n> vite\n\n  VITE ready in 240 ms\n  \u279c  Local: http://localhost:3000/\n",
+    "e2e": "> storefront@1.0.0 test:e2e\n> playwright test\n\nRunning 148 tests using 4 workers\n  \u2713  1 checkout.spec.ts:12 \u203a pays with card (8.1s)\n"
   },
-  "protocol_version": 10
+  "protocol_version": 11
 }

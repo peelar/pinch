@@ -35,6 +35,8 @@ class Fixture:
                                            memory_available_bytes=680_000_000,
                                            swap_used_bytes=3_200_000_000,
                                            memory_pressure="critical")
+            self.snapshot["strain"] = {"since_ms": self.epoch_ms - 90_000, "cause": "memory",
+                                       "critical": True}
         elif scenario == "updates-available":
             self.snapshot["updates"].update(enabled=True, can_check=True,
                                            automatic_checks=True, available_version="0.3.0")
@@ -49,7 +51,7 @@ class Fixture:
             if isinstance(value, dict):
                 return {key: (item + shift if key in (
                     "started_at_ms", "last_output_ms", "quiet_since_ms",
-                    "created_at_ms", "sampled_at_ms"
+                    "created_at_ms", "sampled_at_ms", "since_ms", "stopped_at_ms"
                 ) and item is not None else rebase(item)) for key, item in value.items()}
             if isinstance(value, list):
                 return [rebase(item) for item in value]
@@ -116,6 +118,17 @@ class Fixture:
             if not match:
                 return {"type": "error", "message": "Fixture app is no longer listed."}
             apps.remove(match[0])
+        elif kind == "stop_workload":
+            workload = next((w for w in self.snapshot["workloads"] if w["id"] == request["id"]), None)
+            if not workload:
+                return {"type": "error", "message": "Fixture workload is no longer listed."}
+            self.snapshot["workloads"].remove(workload)
+            process = workload["process"] and self.process(workload["process"])
+            if process:
+                self.stop(process)
+            self.snapshot["stopped_workloads"].insert(0, {
+                "workload": workload, "stopped_at_ms": self.epoch_ms,
+                "strain": (self.snapshot["strain"] or {}).get("cause")})
         elif kind == "set_automatic_update_checks":
             self.snapshot["updates"]["automatic_checks"] = request["enabled"]
         elif kind == "set_settings":

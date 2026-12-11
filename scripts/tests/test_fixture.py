@@ -51,6 +51,16 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(snapshot["processes"][0]["status"]["state"], "running")
         self.assertIn("http://localhost:3001", self.data.dispatch({"type": "logs", "name": "docs"})["text"])
 
+    def test_stopping_a_workload_records_it_and_stops_its_managed_process(self):
+        busy = fixture.Fixture("busy")
+        self.assertEqual(busy.current()["strain"]["cause"], "memory")
+        busy.dispatch({"type": "stop_workload", "id": "w:41006:1799998800"})
+        snapshot = busy.current()
+        self.assertNotIn("e2e", [w["name"] for w in snapshot["workloads"]])
+        self.assertEqual(snapshot["stopped_workloads"][0]["strain"], "memory")
+        self.assertEqual(busy.process("e2e")["status"]["state"], "exited")
+        self.assertEqual(busy.dispatch({"type": "stop_workload", "id": "missing"})["type"], "error")
+
     def test_unknown_commands_cannot_launch_real_processes(self):
         self.assertEqual(self.data.dispatch({"type": "run"})["type"], "error")
         self.assertEqual(self.data.dispatch({"type": "ensure"})["type"], "error")
