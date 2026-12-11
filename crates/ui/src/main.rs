@@ -7,6 +7,7 @@ mod process_list;
 mod resources;
 mod theme;
 mod view;
+mod whats_new;
 
 use std::time::Duration;
 
@@ -89,6 +90,7 @@ fn main() {
     let app = app.init(move || {
         let mut popover = Popover::new(mode, initial);
         popover.handle = Some(state_handle);
+        popover.whats_new = whats_new::load();
         popover
     });
 

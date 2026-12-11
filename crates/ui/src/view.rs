@@ -11,18 +11,20 @@ use pinch_proto::{
     Workload, app_name,
 };
 use rune::{
-    AppHandle, Color, Cursor, Cx, El, Family, ImageCache, ScrollSpec, TextStyle, Tx, col, el, row,
-    text,
+    AppHandle, Color, Cursor, Cx, El, Family, ImageCache, ScrollSpec, Span, TextStyle, Tx, col, el,
+    rich, row, text,
 };
 
 use crate::icons;
 use crate::process_list::ProcessList;
 use crate::resources::{self, Measure};
 use crate::theme::{self, Theme};
+use crate::whats_new::{self, WhatsNew};
 
 pub const WIDTH: f32 = 400.0;
 const LOG_HEIGHT: f32 = 520.0;
 const CONFIGURATION_HEIGHT: f32 = 400.0;
+const WHATS_NEW_HEIGHT: f32 = 480.0;
 const MIN_HEIGHT: f32 = 240.0;
 const MAX_HEIGHT: f32 = 640.0;
 const MONO: Family = Family::Named("Menlo");
@@ -304,6 +306,7 @@ pub fn heavy_apps(apps: &[AppUsage]) -> Vec<&AppUsage> {
 pub enum Screen {
     List,
     Configuration,
+    WhatsNew,
     Logs { name: String, text: String },
     Usage(Measure),
 }
@@ -323,6 +326,7 @@ pub struct Popover {
     pub focused: bool,
     /// When blur last hid the resident panel.
     pub closed_at: Option<Instant>,
+    pub whats_new: WhatsNew,
 }
 
 impl Popover {
@@ -338,6 +342,7 @@ impl Popover {
             handle: None,
             focused: false,
             closed_at: None,
+            whats_new: WhatsNew::default(),
         }
     }
 
@@ -517,6 +522,18 @@ impl Popover {
         }
     }
 
+    fn open_whats_new(&mut self) {
+        self.set_screen(Screen::WhatsNew);
+        if self.whats_new.unread {
+            self.dismiss_whats_new();
+        }
+    }
+
+    fn dismiss_whats_new(&mut self) {
+        self.whats_new.unread = false;
+        whats_new::mark_seen();
+    }
+
     fn back(&mut self) {
         self.set_screen(Screen::List);
     }
@@ -526,7 +543,9 @@ impl Popover {
             return;
         }
         match self.screen {
-            Screen::Logs { .. } | Screen::Configuration | Screen::Usage(_) => self.back(),
+            Screen::Logs { .. } | Screen::Configuration | Screen::WhatsNew | Screen::Usage(_) => {
+                self.back()
+            }
             Screen::List => self.dismiss(tx),
         }
     }
@@ -578,9 +597,11 @@ pub fn view(s: &Popover, cx: &mut Cx<Popover>) -> El {
             .shrink()
             .min_h(0.0)
             .child(header(s, images))
+            .children(notice(s, theme))
             .child(list(s, theme, images)),
         Screen::Logs { name, text } => logs_view(s, name, text, theme),
         Screen::Configuration => configuration(s, theme),
+        Screen::WhatsNew => whats_new_view(s, theme),
         Screen::Usage(measure) => usage(s, *measure, theme, images),
     };
     let root = col()
@@ -598,6 +619,7 @@ pub fn view(s: &Popover, cx: &mut Cx<Popover>) -> El {
             .child(el().grow(1.0)),
         Screen::Logs { .. } => root.h(LOG_HEIGHT),
         Screen::Configuration => root.h(CONFIGURATION_HEIGHT),
+        Screen::WhatsNew => root.h(WHATS_NEW_HEIGHT),
     };
     root.child(footer(s))
 }
@@ -664,6 +686,61 @@ fn header(s: &Popover, images: Option<&ImageCache>) -> El {
         header = header.child(text(variant).font(font(11.0, 400.0)).color(theme.muted));
     }
     header.child(configuration_button(theme, images))
+}
+
+/// One line under the header: an available update, or else the notes that
+/// came with the last one.
+fn notice(s: &Popover, theme: Theme) -> Option<El> {
+    let (message, action) = if let Some(version) = &s.snapshot.updates.available_version {
+        (
+            format!("Pinch {version} is available"),
+            button("notice-update", "Update…", false, theme)
+                .fill(theme.accent)
+                .color(theme.on_accent)
+                .on_press(|s: &mut Popover, tx: &mut Tx| s.check_for_updates(tx)),
+        )
+    } else if s.whats_new.unread {
+        (
+            format!("Updated to Pinch {}", env!("CARGO_PKG_VERSION")),
+            button("notice-whats-new", "What's new", false, theme)
+                .on_press(|s: &mut Popover| s.open_whats_new()),
+        )
+    } else {
+        return None;
+    };
+    let mut actions = row().center_y().gap(4.0).child(action);
+    if s.snapshot.updates.available_version.is_none() {
+        actions = actions.child(
+            icon_button(
+                "notice-dismiss".into(),
+                icons::X,
+                "Dismiss",
+                theme.text,
+                theme,
+            )
+            .on_press(|s: &mut Popover| s.dismiss_whats_new()),
+        );
+    }
+    Some(
+        row()
+            .key("notice")
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .pl(16.0)
+            .pr(12.0)
+            .py(8.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+            .border_layout()
+            .child(
+                text(message)
+                    .font(font(12.0, 500.0))
+                    .color(theme.text)
+                    .truncate()
+                    .shrink(),
+            )
+            .child(actions),
+    )
 }
 
 fn configuration_button(theme: Theme, images: Option<&ImageCache>) -> El {
@@ -1360,7 +1437,21 @@ fn configuration(s: &Popover, theme: Theme) -> El {
             },
             automatic_updates,
             theme,
-        )))
+        ))
+        .child(
+            row()
+                .center_y()
+                .justify_between()
+                .child(
+                    text(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                        .font(font(12.0, 400.0))
+                        .color(theme.faint),
+                )
+                .child(
+                    button("configuration-whats-new", "What's new", false, theme)
+                        .on_press(|s: &mut Popover| s.open_whats_new()),
+                ),
+        ))
         .child(settings_section("Agents", None, theme).child(setting_row(
             "Let agents wait for each other's jobs",
             "Agents may hold back a test run or build until other agents' jobs finish. Off, they start jobs right away.",
@@ -1387,6 +1478,66 @@ fn configuration(s: &Popover, theme: Theme) -> El {
             ),
         )
         .child(body)
+}
+
+/// Release notes for the versions installed since the user last looked.
+fn whats_new_view(s: &Popover, theme: Theme) -> El {
+    let mut body = col().px(16.0).pt(4.0).pb(16.0).gap(16.0);
+    for release in &s.whats_new.releases {
+        let mut section = col().gap(12.0).child(
+            text(release.version.clone())
+                .font(mono(11.0, 600.0))
+                .color(theme.faint),
+        );
+        for note in &release.notes {
+            let mut item = col().gap(2.0).child(
+                styled(&note.title, theme)
+                    .font(font(13.0, 600.0))
+                    .color(theme.text),
+            );
+            if let Some(body) = &note.body {
+                item = item.child(
+                    styled(body, theme)
+                        .font(font(12.0, 400.0))
+                        .color(theme.muted),
+                );
+            }
+            section = section.child(item);
+        }
+        body = body.child(section);
+    }
+    col()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .child(
+            row().px(12.0).pt(12.0).pb(8.0).child(
+                back_button(
+                    "whats-new-back",
+                    text("What's new").font(font(14.0, 600.0)).color(theme.text),
+                    theme,
+                )
+                .grow(1.0),
+            ),
+        )
+        .child(
+            col()
+                .shrink()
+                .min_h(0.0)
+                .child(body)
+                .scroll(ScrollSpec::default()),
+        )
+}
+
+/// Changelog text with its bold and code spans, wrapped.
+fn styled(t: &whats_new::Text, theme: Theme) -> El {
+    let spans = t
+        .bold
+        .iter()
+        .map(|r| Span::new(r.start, r.end).bold().color(theme.text))
+        .chain(t.code.iter().map(|r| Span::new(r.start, r.end).mono()))
+        .collect::<Vec<_>>();
+    rich(t.text.clone(), spans)
 }
 
 /// A bordered group of settings with its title and an optional action.
@@ -1687,7 +1838,7 @@ fn app_row(
 
 fn footer(s: &Popover) -> El {
     let theme = theme::dark();
-    let mut actions = row().center_y().gap(12.0).child(
+    let actions = row().center_y().gap(12.0).child(
         row()
             .key("quit")
             .role("button")
@@ -1705,17 +1856,6 @@ fn footer(s: &Popover) -> El {
                     .group_color(theme.text),
             ),
     );
-    if s.snapshot.updates.available_version.is_some() {
-        actions = actions.child(
-            text("Update…")
-                .key("check-updates")
-                .role("button")
-                .font(font(11.0, 400.0))
-                .color(theme.accent)
-                .cursor(Cursor::Pointer)
-                .on_press(|s: &mut Popover, tx: &mut Tx| s.check_for_updates(tx)),
-        );
-    }
     row()
         .key("footer")
         .fill(theme.tint)
@@ -2206,6 +2346,51 @@ mod tests {
         assert_eq!(rt.state.screen, Screen::Configuration);
         tap(&mut rt, "configuration-back");
         assert_eq!(rt.state.screen, Screen::List);
+    }
+
+    #[test]
+    fn whats_new_opens_from_configuration_and_returns_to_the_list() {
+        let mut rt = runtime(Snapshot::default());
+        tap(&mut rt, "configuration");
+        tap(&mut rt, "configuration-whats-new");
+        assert_eq!(rt.state.screen, Screen::WhatsNew);
+        tap(&mut rt, "whats-new-back");
+        assert_eq!(rt.state.screen, Screen::List);
+    }
+
+    #[test]
+    fn the_notice_offers_unread_notes_until_they_are_opened() {
+        isolate();
+        let mut popover = Popover::new(Mode::Dev, Snapshot::default());
+        popover.whats_new.unread = true;
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(popover, view, (400.0, 700.0), env);
+        rt.frame(0.0);
+        tap(&mut rt, "notice-whats-new");
+        assert_eq!(rt.state.screen, Screen::WhatsNew);
+        assert!(!rt.state.whats_new.unread);
+        tap(&mut rt, "whats-new-back");
+        assert!(rt.find("notice").is_none());
+    }
+
+    #[test]
+    fn an_available_update_takes_the_notice_from_unread_notes() {
+        isolate();
+        let mut snapshot = Snapshot::default();
+        snapshot.updates.available_version = Some("9.0.0".into());
+        let mut popover = Popover::new(Mode::Dev, snapshot);
+        popover.whats_new.unread = true;
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(popover, view, (400.0, 700.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("notice-update").is_some());
+        assert!(rt.find("notice-whats-new").is_none());
     }
 
     #[test]

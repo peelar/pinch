@@ -138,7 +138,7 @@ The [README](README.md#get-pinch) has the public installer command. It installs
 directory to zsh/bash PATH configuration. Open a new terminal afterward.
 The first CLI command starts the engine and menu bar on demand.
 
-The app checks for updates daily and shows **Update…** in the popover footer
+The app checks for updates daily and offers **Update…** under the popover header
 when a published stable release is available. The **cog button** in the header
 opens the configuration panel, where **Automatic updates** controls background checks and **Check for
 Updates…** opens the update dialog manually.
@@ -146,6 +146,13 @@ Installation always requires approval. Sparkle verifies the archive's Ed25519
 signature, replaces the bundle, and relaunches Pinch. Managed servers keep their
 PIDs and are re-adopted after restart. The CLI symlink and saved state stay put.
 Existing installations need one installer upgrade to gain the updater.
+
+A line under the popover header offers an available update. Otherwise, after an
+update, it offers **What's new**: the `CHANGELOG.md` entries newer than the last
+version whose notes were opened or dismissed. The UI embeds the changelog at build
+time and records that version in `seen-version` in the state directory. A fresh
+install records its version without showing notes. Configuration shows the
+installed version with a **What's new** button.
 
 You can also rerun the installer to update. It shuts down the matching engine
 before replacing the bundle; managed servers and saved state survive. The installed skill only
