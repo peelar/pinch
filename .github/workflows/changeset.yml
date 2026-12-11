@@ -18,14 +18,20 @@ jobs:
           package-manager-cache: false
       - uses: pnpm/action-setup@v5
       - run: pnpm install --frozen-lockfile
-      - name: Require a new changeset with a version bump
-        if: ${{ !contains(github.event.pull_request.labels.*.name, 'skip changeset') }}
+      - name: Add a changeset exactly when the change ships to users
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          UNCHANGED: ${{ contains(github.event.pull_request.labels.*.name, 'skip changeset') }}
+        run: |
+          args=(--since "$BASE_SHA")
+          if [ "$UNCHANGED" = true ]; then args+=(--unchanged-behavior); fi
+          python3 scripts/check_changesets.py "${args[@]}"
+      - name: Bump pinch in each changeset
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           if ! git diff --name-only --diff-filter=A "$BASE_SHA"...HEAD -- '.changeset/*.md' ':!.changeset/README.md' | grep -q .; then
-            echo '::error::Add a changeset with pnpm changeset, or apply the skip changeset label for changes that preserve app behavior.'
-            exit 1
+            exit 0
           fi
           pnpm changeset status --since "$BASE_SHA" --output "$RUNNER_TEMP/changeset-status.json"
           node --input-type=module -e '

@@ -409,16 +409,17 @@ CI caches Cargo dependencies and their build outputs between runs. Its debug
 builds keep file and line information for backtraces without full debugger
 metadata; local development and release profiles keep their existing settings.
 
-Add a Changeset for changes users should receive in a release:
+Add a Changeset only for changes users receive in a release:
 
 ```sh
 pnpm changeset
 ```
 
-Select `pinch` and an appropriate bump; use patch for fixes. Internal
-refactors, tests, CI, and contributor docs that preserve app behavior need none;
-on a pull request, apply the `skip changeset` label. Pushing a changeset to
-`main` releases it; see [the release workflow](.changeset/README.md).
+Select `pinch` and an appropriate bump; use patch for fixes. Tooling, CI, tests,
+docs, and refactors that preserve app behavior get none; a refactor of app
+sources on a pull request takes the `skip changeset` label. Pushing a changeset
+to `main` releases it; see [the release workflow](.changeset/README.md), which
+lists what counts as shipping.
 
 ## Release packaging
 

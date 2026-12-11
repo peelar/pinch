@@ -33,6 +33,9 @@ jobs:
           package-manager-cache: false
       - uses: pnpm/action-setup@v5
       - run: pnpm install --frozen-lockfile
+      # Pushes to main skip pull request checks; release only changesets that pass them.
+      - name: Check pending changesets
+        run: python3 scripts/check_changesets.py --release
       - name: Version pending changesets and commit them to main
         run: |
           if ! find .changeset -maxdepth 1 -name '*.md' ! -name README.md | grep -q .; then

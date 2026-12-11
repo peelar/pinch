@@ -1,11 +1,21 @@
 # Versioning Pinch
 
-Changes that alter app behavior must add a changeset: run `pnpm changeset`,
-select a version bump for `pinch`, and commit the generated Markdown file with
-the change. Use patch bumps for fixes. Internal refactors, tests, CI, and
-contributor docs that preserve app behavior need none. Commits may be pushed
-straight to `main`. Pull requests run the **Require changeset** check, which the
-`skip changeset` label waives.
+Changes users receive must add a changeset, and nothing else may: every
+changeset becomes release notes and a release. Run `pnpm changeset`, select a
+version bump for `pinch`, and commit the generated Markdown file with the
+change. Use patch bumps for fixes.
+
+Users receive the app's sources (`crates/` outside tests, `native/`,
+`assets/brand/`, `skill/`, Cargo files) and the installer (`scripts/bundle.sh`,
+`scripts/install.sh`). A change outside those, such as tooling, CI, tests, or
+docs, gets no changeset. A change inside them gets one unless app behavior is
+unchanged, as in a refactor; on a pull request, mark that with the
+`skip changeset` label. The **Require changeset** check enforces both
+directions. Commits may be pushed straight to `main`; run
+`python3 scripts/check_changesets.py --since origin/main` before pushing. The
+Release workflow runs the same script with `--release` before versioning: it
+refuses to release unless each pending changeset was committed together with a
+change that ships, so commit a changeset with its change.
 
 The app shows changesets in **What's new** after an update, so write them for
 users, as a title and an optional description:
