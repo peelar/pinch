@@ -31,10 +31,12 @@ checks) as pinch jobs so other agents on this machine can see them. Run quick
 commands directly: a job's output goes to its log, not your terminal.
 
 1. Check first: `pinch load` (or `--json`). It shows machine CPU, available
-   RAM and memory pressure; every running job from any agent or worktree with
-   its usage and estimated time left; the biggest processes pinch did not
-   start; what this project's jobs cost in their last successful run; and
-   whether the user lets agents wait for each other.
+   RAM and memory pressure, and whether the Mac is strained; every running job
+   from any agent or worktree with its usage and estimated time left; the
+   heaviest workloads on the machine (a command and everything it started),
+   whoever started them; the biggest apps;
+   what this project's jobs cost in their last successful run; and whether the
+   user lets agents wait for each other.
 2. Only the user decides whether you may hold a job back. If `pinch load`
    says waiting is off (`"agents_wait_for_jobs": false`), start your job right
    away; never delay or skip it on your own because of machine load. If
@@ -52,3 +54,13 @@ exits 0, 1 when it fails or ends without an exit code, and 124 when
 waiting again is safe. Use the ID from `pinch load` or `pinch ps` for another
 agent's job, since names repeat across worktrees. Read results with
 `pinch logs <id> --tail 200`.
+
+## When the user stops your work
+
+Pinch shows the user every heavy workload on the machine, including commands
+you ran directly, and lets them stop it. A stopped workload ends as if killed
+(SIGTERM, then SIGKILL after five seconds). If a command of yours ended that
+way, check `pinch load`: under "STOPPED BY THE USER" it lists what the user
+stopped, when, and whether the Mac was strained. The user stopped it on
+purpose. Don't rerun it unchanged: run a smaller part of it (fewer test
+workers, one package), or ask the user.

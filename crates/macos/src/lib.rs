@@ -19,13 +19,14 @@ use std::sync::{Mutex, OnceLock};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::{AnyThread, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{AnyThread, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSCellImagePosition, NSImage, NSScreen,
-    NSStatusBar, NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength,
+    NSApplication, NSApplicationActivationPolicy, NSCellImagePosition, NSColor,
+    NSCompositingOperation, NSImage, NSRectFillUsingOperation, NSScreen, NSStatusBar,
+    NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSBundle, NSData, NSObject, NSObjectProtocol, NSSet, NSSize,
+    MainThreadMarker, NSArray, NSBundle, NSData, NSObject, NSObjectProtocol, NSRect, NSSet, NSSize,
     NSString, NSTimer,
 };
 use objc2_user_notifications::{
@@ -36,7 +37,7 @@ use objc2_user_notifications::{
     UNNotificationSetting, UNNotificationSettings, UNNotificationSound, UNUserNotificationCenter,
     UNUserNotificationCenterDelegate,
 };
-use pinch_proto::{Decision, NotificationStatus};
+use pinch_proto::{Decision, NotificationStatus, Strain, StrainCause};
 
 /// Where the menu bar icon sits, in the top-left-origin coordinates GPUI uses
 /// (points): the popover opens centred under `x_center`, just below `y_bottom`.
@@ -68,6 +69,7 @@ enum Command {
         decisions: Vec<Decision>,
         restored: bool,
     },
+    Strain(Option<Strain>),
 }
 
 #[derive(Clone)]
@@ -81,6 +83,11 @@ impl Handle {
             decisions: decisions.to_vec(),
             restored,
         });
+    }
+
+    /// Tint the icon while the Mac is struggling.
+    pub fn set_strain(&self, strain: Option<Strain>) {
+        let _ = self.tx.send(Command::Strain(strain));
     }
 }
 
@@ -289,6 +296,48 @@ fn post(id: &str, title: &str, body: &str) {
     center.addNotificationRequest_withCompletionHandler(&request, Some(&done));
 }
 
+const TOOLTIP: &str = "Pinch — local servers under control";
+
+/// Orange while the Mac struggles, red under critical memory pressure; the
+/// popover then leads with what is causing it. The menu bar ignores
+/// `contentTintColor` on template images, so a strained icon is a colored,
+/// non-template copy of the normal one.
+fn set_strain(button: &NSStatusBarButton, icon: Option<&NSImage>, strain: Option<Strain>) {
+    let tint = strain.map(|s| {
+        if s.critical {
+            NSColor::systemRedColor()
+        } else {
+            NSColor::systemOrangeColor()
+        }
+    });
+    if let Some(icon) = icon {
+        let image = match tint {
+            Some(color) => tinted(icon, color),
+            None => icon.retain(),
+        };
+        button.setImage(Some(&image));
+    }
+    let tooltip = match strain.map(|s| s.cause) {
+        Some(StrainCause::Memory) => "Pinch — memory is running low. Click to see what's using it.",
+        Some(StrainCause::Cpu) => "Pinch — the CPU is maxed out. Click to see what's using it.",
+        None => TOOLTIP,
+    };
+    button.setToolTip(Some(&ns(tooltip)));
+}
+
+fn tinted(icon: &NSImage, color: Retained<NSColor>) -> Retained<NSImage> {
+    let source = icon.retain();
+    let draw = RcBlock::new(move |rect: NSRect| -> objc2::runtime::Bool {
+        source.drawInRect(rect);
+        color.set();
+        NSRectFillUsingOperation(rect, NSCompositingOperation::SourceAtop);
+        objc2::runtime::Bool::YES
+    });
+    let image = NSImage::imageWithSize_flipped_drawingHandler(icon.size(), false, &draw);
+    image.setTemplate(false);
+    image
+}
+
 fn set_badge(button: &NSStatusBarButton, n: usize, variant: Option<&str>) {
     let title = if n == 0 {
         String::new()
@@ -322,13 +371,14 @@ pub fn run(
     let target: Retained<ClickTarget> = unsafe { msg_send![ClickTarget::alloc(mtm), init] };
     let button = status_item.button(mtm).expect("status item has a button");
     let data = NSData::with_bytes(include_bytes!("../../../assets/brand/menu-bar.png"));
-    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+    let icon = NSImage::initWithData(NSImage::alloc(), &data);
+    if let Some(image) = &icon {
         image.setSize(NSSize::new(24.0, 16.0));
         image.setTemplate(true);
-        button.setImage(Some(&image));
+        button.setImage(Some(image));
         button.setImagePosition(NSCellImagePosition::ImageLeft);
     }
-    button.setToolTip(Some(&ns("Pinch — local servers under control")));
+    button.setToolTip(Some(&ns(TOOLTIP)));
     unsafe {
         button.setTarget(Some(&target));
         button.setAction(Some(sel!(clicked:)));
@@ -385,6 +435,7 @@ pub fn run(
                     *decisions = next;
                     set_badge(&timer_button, decisions.len(), variant.as_deref());
                 }
+                Command::Strain(strain) => set_strain(&timer_button, icon.as_deref(), strain),
             }
         }
         if notifications {

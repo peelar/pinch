@@ -31,6 +31,11 @@ pub fn hooks() -> Hooks {
                 menu_bar.sync_decisions(decisions, false);
             }
         }),
+        strain_changed: Box::new(|strain| {
+            if let Some(menu_bar) = MENU_BAR.get() {
+                menu_bar.set_strain(strain);
+            }
+        }),
     }
 }
 
@@ -66,7 +71,9 @@ pub fn run(runtime: EngineRuntime) -> Result<()> {
         callbacks,
         pinch_client::installation::variant().map(str::to_owned),
         move |handle| {
-            handle.sync_decisions(&engine.snapshot().1, true);
+            let snapshot = engine.snapshot();
+            handle.sync_decisions(&snapshot.decisions, true);
+            handle.set_strain(snapshot.strain);
             let _ = MENU_BAR.set(handle);
             ready_runtime.start_sampler();
             first_launch_ui.prepare();

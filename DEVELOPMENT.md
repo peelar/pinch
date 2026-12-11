@@ -86,9 +86,11 @@ python3 scripts/fixture.py --scenario busy
 ```
 
 The `busy` scenario shows red CPU and RAM meters under critical memory
-pressure. **All apps ›** or either meter opens the per-app usage view. Closing
-the automated Chrome removes it from the sample data; Quit asks the real app and
-fails because the fixture PIDs are fake.
+pressure, with **Your Mac is out of memory** listing the heaviest commands and
+apps above Servers. Stopping a command there removes it from the sample data
+and records it for `pinch load`. **All apps ›** or either meter opens the usage
+view of apps and commands. Closing the automated Chrome removes it from the
+sample data; Quit asks the real app and fails because the fixture PIDs are fake.
 
 For native automation, use a named fixture bundle so tools can select its window
 separately from the running regular app:
@@ -268,6 +270,38 @@ conservative text checks, including feature-gated code; keep native references
 inside the owning module. Intentional ownership changes require corresponding
 updates to checks and agent instructions, with a review explanation.
 
+### Workloads and strain
+
+Each sampling pass also groups every process into workloads, in
+`crates/engine/src/workloads.rs`. A workload is one command and what it
+started: a process group, since shells and agents give each command its own
+group and the group survives the shell exiting. A group whose leader was
+started by a non-leader process of another workload joins it, so a test
+runner's detached web server belongs to the test run; group leaders that start
+groups (shells, agents, terminals) stay separate. Groups led by an app bundle,
+by macOS (`/System`, `/usr/libexec`, `/usr/sbin`, `/sbin`), or by another user
+are not workloads; apps keep their own rows. Groups never join through an agent
+CLI, so an agent's commands stay separate from its session, which is itself a
+workload. Workloads Pinch started take their
+managed name and agent; others name the nearest agent CLI or app above the
+command, learned while its parents are alive. An engine restart forgets who
+started a workload whose shell has exited.
+
+The Mac is strained while the kernel reports warning or critical memory
+pressure, or after five samples (about ten seconds) of at least 85% CPU; five
+calm samples end it. The menu bar icon turns orange, red under critical
+pressure, and the popover leads with the three heaviest workloads or closable
+apps by the short resource. Thresholds are constants in `workloads.rs`; to
+see strain locally, keep every core busy, as `pinch load` reports.
+
+Stopping a workload is the user's click. It rechecks that each process group
+still holds a process it measured (a group id is reused only once the group is
+empty), SIGTERMs every group, and SIGKILLs groups still present after five
+seconds. This applies whoever started the command; a
+workload Pinch started is also marked stopped. Pinch keeps the last 20 stops in
+`stopped-workloads.json`, and `pinch load` shows those from the last day so
+agents learn why their command ended.
+
 ### Process identity
 
 `run` and `ensure` require `--harness` or `PINCH_HARNESS`. Supported values are
@@ -281,9 +315,10 @@ registered with a harness before they can be restarted.
 `ensure` reuses an equivalent running command within the repo and rejects a
 same-name process with a different command. Registered processes and discovered
 listeners have separate controls. A runtime name or port does not establish
-that a listener is a dev server. Discovered termination requires a separate
-identity confirmation and rechecks PID/start time before sending SIGTERM to that
-PID alone; it never signals the group or escalates to SIGKILL.
+that a listener is a dev server. Stopping a discovered server from its row
+requires a separate identity confirmation and rechecks PID/start time before
+sending SIGTERM to that PID alone. Stopping its whole command, including
+SIGKILL, goes through workloads (see above).
 
 ### Recognized processes
 

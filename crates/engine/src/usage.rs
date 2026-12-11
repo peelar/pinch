@@ -35,8 +35,14 @@ struct Sample<'a> {
     memory_bytes: u64,
 }
 
-/// `skip` holds processes the list already shows as servers.
-pub fn top_apps(sys: &System, cpu_advanced: &HashSet<u32>, skip: &HashSet<u32>) -> Vec<AppUsage> {
+/// `skip` holds processes the list already shows as servers or workloads;
+/// `memory` is each process's [`footprint`] from this sample.
+pub fn top_apps(
+    sys: &System,
+    cpu_advanced: &HashSet<u32>,
+    memory: &HashMap<u32, u64>,
+    skip: &HashSet<u32>,
+) -> Vec<AppUsage> {
     let own_bundle = std::env::current_exe()
         .ok()
         .and_then(|exe| app_bundle_path(&exe.to_string_lossy()));
@@ -65,7 +71,10 @@ pub fn top_apps(sys: &System, cpu_advanced: &HashSet<u32>, skip: &HashSet<u32>) 
                 } else {
                     0.0
                 },
-                memory_bytes: footprint(pid).unwrap_or_else(|| process.memory()),
+                memory_bytes: memory
+                    .get(&pid)
+                    .copied()
+                    .unwrap_or_else(|| process.memory()),
             }
         })
         .collect::<Vec<_>>();
@@ -241,6 +250,72 @@ pub(crate) fn footprint(pid: u32) -> Option<u64> {
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn footprint(_pid: u32) -> Option<u64> {
     None
+}
+
+/// What `ps` knows about a process and grouping needs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BsdInfo {
+    pub pgid: u32,
+    pub uid: u32,
+    pub started_at_s: u64,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn bsd_info(pid: u32) -> Option<BsdInfo> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the buffer is a proc_bsdinfo of the size we pass.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    // SAFETY: the kernel filled the whole buffer.
+    (written == size).then(|| {
+        let info = unsafe { info.assume_init() };
+        BsdInfo {
+            pgid: info.pbi_pgid,
+            uid: info.pbi_uid,
+            started_at_s: info.pbi_start_tvsec,
+        }
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn bsd_info(_pid: u32) -> Option<BsdInfo> {
+    None
+}
+
+/// Processes currently in a process group, with their start times.
+#[cfg(target_os = "macos")]
+pub(crate) fn group_members(pgid: u32) -> Vec<(u32, u64)> {
+    // `PROC_PGRP_ONLY` from <sys/proc_info.h>; libc does not export it.
+    const PROC_PGRP_ONLY: u32 = 2;
+    let mut pids = vec![0 as libc::c_int; 4096];
+    let bytes = (pids.len() * std::mem::size_of::<libc::c_int>()) as libc::c_int;
+    // SAFETY: the buffer holds `bytes` bytes of pids.
+    let written =
+        unsafe { libc::proc_listpids(PROC_PGRP_ONLY, pgid, pids.as_mut_ptr().cast(), bytes) };
+    let count = (written.max(0) as usize) / std::mem::size_of::<libc::c_int>();
+    pids[..count]
+        .iter()
+        .filter(|pid| **pid > 0)
+        .filter_map(|pid| {
+            let pid = *pid as u32;
+            bsd_info(pid)
+                .filter(|info| info.pgid == pgid)
+                .map(|info| (pid, info.started_at_s))
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn group_members(_pgid: u32) -> Vec<(u32, u64)> {
+    Vec::new()
 }
 
 /// macOS's own judgement of memory: high "used" alone is normal, because

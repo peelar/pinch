@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped on any breaking change to [`Request`] or [`Response`]; clients and
 /// the engine refuse to talk across versions.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// Stable id of a managed process, assigned by the engine.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -329,6 +329,74 @@ pub struct AppUsage {
     pub memory_bytes: u64,
 }
 
+/// One command and everything it started, found by watching processes:
+/// a process group, plus groups its processes detached (such as a test
+/// runner's web server). Whoever started it, the user can stop it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Workload {
+    /// `w:<process group>:<start time>`; changes when the group is reused.
+    pub id: String,
+    pub name: String,
+    pub command: Vec<String>,
+    pub cwd: String,
+    pub repo: Option<String>,
+    /// Main checkout shared by all worktrees of `repo`.
+    #[serde(default)]
+    pub project: Option<String>,
+    pub branch: Option<String>,
+    /// The agent or app it ran under, when Pinch saw that.
+    pub started_by: Option<String>,
+    /// Set when it was started through Pinch.
+    pub process: Option<ProcessId>,
+    pub process_count: u32,
+    /// Sum over processes, Activity Monitor style: 100% is one full core.
+    pub cpu_percent: f32,
+    pub memory_bytes: u64,
+    pub started_at_ms: u64,
+}
+
+impl Workload {
+    /// `pinch@main` or the working directory's last component.
+    pub fn place(&self) -> Option<String> {
+        let dir = self
+            .project
+            .as_deref()
+            .or(self.repo.as_deref())
+            .unwrap_or(&self.cwd);
+        let name = dir.rsplit('/').find(|part| !part.is_empty())?;
+        Some(match &self.branch {
+            Some(branch) => format!("{name}@{branch}"),
+            None => name.to_string(),
+        })
+    }
+}
+
+/// The Mac is struggling: the kernel reports memory pressure, or the CPU
+/// has stayed near full for a while. Short spikes don't count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Strain {
+    pub since_ms: u64,
+    pub cause: StrainCause,
+    /// Memory pressure is critical.
+    pub critical: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrainCause {
+    Memory,
+    Cpu,
+}
+
+/// A workload the user stopped, kept so agents learn why their command ended.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoppedWorkload {
+    pub workload: Workload,
+    pub stopped_at_ms: u64,
+    /// What was straining the Mac when the user stopped it.
+    pub strain: Option<StrainCause>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum Close {
@@ -463,6 +531,10 @@ pub enum Request {
         pid: u32,
         started_at_s: u64,
     },
+    /// Stop a listed workload: SIGTERM its process groups, SIGKILL after 5s.
+    StopWorkload {
+        id: String,
+    },
     /// Mark this running process as expected until it exits.
     Recognize {
         process: Box<ProcessInfo>,
@@ -518,6 +590,14 @@ pub enum Response {
         job_runs: Vec<JobRun>,
         #[serde(default)]
         settings: Settings,
+        /// Heaviest workloads, by CPU and by memory.
+        #[serde(default)]
+        workloads: Vec<Workload>,
+        #[serde(default)]
+        strain: Option<Strain>,
+        /// Workloads the user stopped in the last day, newest first.
+        #[serde(default)]
+        stopped_workloads: Vec<StoppedWorkload>,
     },
     Logs {
         text: String,
@@ -650,6 +730,13 @@ mod tests {
             apps: vec![],
             job_runs: vec![],
             settings: Settings::default(),
+            workloads: vec![],
+            strain: Some(Strain {
+                since_ms: 100,
+                cause: StrainCause::Cpu,
+                critical: false,
+            }),
+            stopped_workloads: vec![],
             system: SystemMetrics {
                 cpu_percent: Some(42.0),
                 memory_used_bytes: 12_000,
@@ -661,9 +748,10 @@ mod tests {
             },
         };
         let json = serde_json::to_string(&response).unwrap();
-        let Response::Snapshot { system, .. } = serde_json::from_str(&json).unwrap() else {
+        let Response::Snapshot { system, strain, .. } = serde_json::from_str(&json).unwrap() else {
             panic!("expected snapshot");
         };
+        assert_eq!(strain.map(|s| s.cause), Some(StrainCause::Cpu));
         assert_eq!(system.cpu_percent, Some(42.0));
         assert_eq!(system.memory_used_bytes, 12_000);
         assert_eq!(system.memory_total_bytes, 16_000);
