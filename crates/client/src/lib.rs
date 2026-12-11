@@ -82,7 +82,12 @@ pub fn sibling_exe(name: &str) -> Result<PathBuf> {
 /// Send one request to a running engine.
 pub fn request(req: &Request) -> Result<Response> {
     let mut stream = UnixStream::connect(socket_path()).context("engine is not running")?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    // Deleting removes whole checkouts one after another; let it finish.
+    let timeout = match req {
+        Request::DeleteLeftovers { .. } => None,
+        _ => Some(Duration::from_secs(30)),
+    };
+    stream.set_read_timeout(timeout)?;
     let mut line = serde_json::to_string(req)?;
     line.push('\n');
     stream.write_all(line.as_bytes())?;

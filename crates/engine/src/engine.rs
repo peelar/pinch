@@ -24,6 +24,7 @@ use pinch_proto::{
 use serde::{Deserialize, Serialize};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
+use crate::disk::{Disk, Roots};
 use crate::workloads::{self, StrainTracker};
 use crate::{discovery, usage};
 
@@ -135,6 +136,7 @@ pub struct Engine {
     sampler: Mutex<Sampler>,
     cfg: Config,
     hooks: Hooks,
+    disk: Arc<Disk>,
 }
 
 fn refresh_kind() -> ProcessRefreshKind {
@@ -248,9 +250,14 @@ impl Engine {
             sampler: Mutex::new(sampler),
             cfg,
             hooks,
+            disk: Disk::new(Roots::from_env()),
         });
         save(&engine.lock());
         Ok(engine)
+    }
+
+    pub(crate) fn disk(&self) -> &Arc<Disk> {
+        &self.disk
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -799,6 +806,12 @@ impl Engine {
         let now = now_ms();
         let strain = sampler.strain.update(&system_metrics, now);
         let sys = &sampler.sys;
+        self.disk.set_busy(
+            sys.processes()
+                .values()
+                .filter_map(|p| p.cwd().map(Path::to_path_buf))
+                .collect(),
+        );
         let children = children_map(sys);
         let memory: HashMap<u32, u64> = sys
             .processes()
@@ -1711,6 +1724,7 @@ mod identity_tests {
                 stale_after: Duration::from_secs(3600),
             },
             hooks: Hooks::default(),
+            disk: Disk::new(Roots::from_env()),
         };
         for target in ["node:3000", "pid:999999:123", "3000"] {
             assert!(
@@ -1815,6 +1829,7 @@ mod identity_tests {
                 stale_after: Duration::from_secs(3600),
             },
             hooks: Hooks::default(),
+            disk: Disk::new(Roots::from_env()),
         }
     }
 

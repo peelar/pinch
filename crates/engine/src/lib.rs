@@ -1,6 +1,7 @@
 //! Process runtime shared by headless operation and desktop composition.
 
 mod discovery;
+mod disk;
 mod engine;
 mod server;
 mod updates;
@@ -58,6 +59,7 @@ impl EngineRuntime {
     pub fn start_sampler(&self) {
         let engine = Arc::clone(&self.engine);
         engine.tick();
+        engine.disk().start();
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_secs(2));

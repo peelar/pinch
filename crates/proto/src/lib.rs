@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped on any breaking change to [`Request`] or [`Response`]; clients and
 /// the engine refuse to talk across versions.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// Stable id of a managed process, assigned by the engine.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -484,6 +484,107 @@ pub enum DecisionAnswer {
     Keep,
 }
 
+/// The agent tool that created a folder on disk, judged by where it lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentTool {
+    T3Code,
+    Codex,
+    ClaudeCode,
+    Conductor,
+    Cursor,
+    Grok,
+    Sculptor,
+    VibeKanban,
+}
+
+impl AgentTool {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::T3Code => "T3 Code",
+            Self::Codex => "Codex",
+            Self::ClaudeCode => "Claude Code",
+            Self::Conductor => "Conductor",
+            Self::Cursor => "Cursor",
+            Self::Grok => "Grok",
+            Self::Sculptor => "Sculptor",
+            Self::VibeKanban => "Vibe Kanban",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftoverKind {
+    /// A git worktree an agent checked out.
+    Worktree,
+    /// An agent's working folder that is not a git checkout, such as a
+    /// project-less chat's scratch folder or a session's temporary folder.
+    Folder,
+    /// A stopped Docker Compose container started from an agent's folder.
+    Container,
+}
+
+/// Something agents left on disk, and whether Pinch can safely delete it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Leftover {
+    /// Stable across scans: the path, or the container's id.
+    pub id: String,
+    pub kind: LeftoverKind,
+    pub tool: Option<AgentTool>,
+    /// Folder path, or the container's name.
+    pub path: String,
+    /// Main checkout a worktree belongs to; for a container or a session's
+    /// temporary folder, the folder it was started from.
+    pub project: Option<String>,
+    pub branch: Option<String>,
+    /// Space removing it would free; `None` until measured. Files hard-linked
+    /// from elsewhere, such as pnpm's store, count only when every link is
+    /// inside it.
+    pub freeable_bytes: Option<u64>,
+    pub modified_ms: Option<u64>,
+    pub deletable: bool,
+    /// Why it can go, or why Pinch keeps it; the first is the headline.
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiskReport {
+    /// When the last scan finished; `None` before the first one.
+    pub scanned_at_ms: Option<u64>,
+    pub scanning: bool,
+    pub leftovers: Vec<Leftover>,
+    /// Sources that could not be read, such as a stopped Docker engine.
+    pub notes: Vec<String>,
+}
+
+impl DiskReport {
+    pub fn summary(&self) -> DiskSummary {
+        let deletable = self.leftovers.iter().filter(|l| l.deletable);
+        DiskSummary {
+            scanned_at_ms: self.scanned_at_ms,
+            scanning: self.scanning,
+            deletable_count: deletable.clone().count() as u32,
+            deletable_bytes: deletable.filter_map(|l| l.freeable_bytes).sum(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskSummary {
+    pub scanned_at_ms: Option<u64>,
+    pub scanning: bool,
+    pub deletable_count: u32,
+    pub deletable_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Deletion {
+    pub id: String,
+    /// What happened, or why it was left alone.
+    pub result: Result<String, String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Spawn {
     pub agent: AgentMetadata,
@@ -557,6 +658,16 @@ pub enum Request {
         decision: String,
         answer: DecisionAnswer,
     },
+    /// What agents left on disk, from the last scan. `refresh` starts a new
+    /// scan without waiting for it.
+    Disk {
+        #[serde(default)]
+        refresh: bool,
+    },
+    /// Check each leftover again and remove the ones that are still safe to.
+    DeleteLeftovers {
+        ids: Vec<String>,
+    },
     /// Quit the engine. Managed processes keep running.
     Shutdown,
 }
@@ -598,6 +709,14 @@ pub enum Response {
         /// Workloads the user stopped in the last day, newest first.
         #[serde(default)]
         stopped_workloads: Vec<StoppedWorkload>,
+        #[serde(default)]
+        disk: DiskSummary,
+    },
+    Disk {
+        report: DiskReport,
+    },
+    LeftoversDeleted {
+        results: Vec<Deletion>,
     },
     Logs {
         text: String,
@@ -643,6 +762,9 @@ mod tests {
                 .iter()
                 .all(|d| processes.iter().any(|p| p.id == d.process))
         );
+        let disk: DiskReport = serde_json::from_value(fixture["disk"].clone()).unwrap();
+        assert!(disk.leftovers.iter().any(|l| l.deletable));
+        assert!(disk.leftovers.iter().any(|l| !l.deletable));
     }
 
     #[test]
@@ -737,6 +859,7 @@ mod tests {
                 critical: false,
             }),
             stopped_workloads: vec![],
+            disk: DiskSummary::default(),
             system: SystemMetrics {
                 cpu_percent: Some(42.0),
                 memory_used_bytes: 12_000,

@@ -23,10 +23,12 @@ class Fixture:
         self.snapshot = data["snapshot"]
         self.logs = data["logs"]
         self.epoch_ms = data["epoch_ms"]
+        self.disk = data["disk"]
         self.process_rules = {p["id"] for p in self.snapshot["processes"]
                               if p["recognized"] and not p["app"]}
         if scenario == "empty":
             self.snapshot.update(processes=[], decisions=[])
+            self.disk.update(leftovers=[])
             self.process_rules.clear()
         elif scenario == "notifications-disabled":
             self.snapshot["notifications"] = "disabled"
@@ -41,23 +43,30 @@ class Fixture:
             self.snapshot["updates"].update(enabled=True, can_check=True,
                                            automatic_checks=True, available_version="0.3.0")
 
+    def rebase(self, value):
+        shift = int(time.time() * 1000) - self.epoch_ms
+        if isinstance(value, dict):
+            return {key: (item + shift if key in (
+                "started_at_ms", "last_output_ms", "quiet_since_ms",
+                "created_at_ms", "sampled_at_ms", "since_ms", "stopped_at_ms", "scanned_at_ms",
+                "modified_ms"
+            ) and item is not None else self.rebase(item)) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self.rebase(item) for item in value]
+        return value
+
+    def disk_summary(self):
+        deletable = [l for l in self.disk["leftovers"] if l["deletable"]]
+        return {"scanned_at_ms": self.disk["scanned_at_ms"], "scanning": False,
+                "deletable_count": len(deletable),
+                "deletable_bytes": sum(l["freeable_bytes"] or 0 for l in deletable)}
+
     def current(self):
         result = deepcopy(self.snapshot)
+        result["disk"] = self.disk_summary()
         for process in result["processes"]:
             process["recognized"] = bool(process["app"]) or process["id"] in self.process_rules
-        shift = int(time.time() * 1000) - self.epoch_ms
-
-        def rebase(value):
-            if isinstance(value, dict):
-                return {key: (item + shift if key in (
-                    "started_at_ms", "last_output_ms", "quiet_since_ms",
-                    "created_at_ms", "sampled_at_ms", "since_ms", "stopped_at_ms"
-                ) and item is not None else rebase(item)) for key, item in value.items()}
-            if isinstance(value, list):
-                return [rebase(item) for item in value]
-            return value
-
-        return rebase(result)
+        return self.rebase(result)
 
     def process(self, target):
         return next((p for p in self.snapshot["processes"]
@@ -73,6 +82,18 @@ class Fixture:
         kind = request["type"]
         if kind == "snapshot":
             return self.current()
+        if kind == "disk":
+            return {"type": "disk", "report": self.rebase(deepcopy(self.disk))}
+        if kind == "delete_leftovers":
+            results = []
+            for leftover_id in request["ids"]:
+                leftover = next((l for l in self.disk["leftovers"] if l["id"] == leftover_id), None)
+                if leftover and leftover["deletable"]:
+                    self.disk["leftovers"].remove(leftover)
+                    results.append({"id": leftover_id, "result": {"Ok": "Removed"}})
+                else:
+                    results.append({"id": leftover_id, "result": {"Err": "Not safe to remove"}})
+            return {"type": "leftovers_deleted", "results": results}
         if kind == "hello":
             return {"type": "hello", "version": self.protocol_version}
         if kind == "logs":

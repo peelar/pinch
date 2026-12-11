@@ -106,8 +106,20 @@ fn dispatch(
                     workloads: snapshot.workloads,
                     strain: snapshot.strain,
                     stopped_workloads: snapshot.stopped_workloads,
+                    disk: engine.disk().report().summary(),
                 }
             }
+            Request::Disk { refresh } => {
+                if refresh {
+                    engine.disk().refresh();
+                }
+                let mut report = engine.disk().report();
+                report.scanning |= refresh;
+                Response::Disk { report }
+            }
+            Request::DeleteLeftovers { ids } => Response::LeftoversDeleted {
+                results: engine.disk().delete(&ids),
+            },
             Request::CheckForUpdates => {
                 (updates.check)()?;
                 Response::Ok

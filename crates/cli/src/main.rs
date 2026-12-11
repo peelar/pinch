@@ -11,9 +11,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use pinch_client::{now_ms, project_root, request_autostart};
 use pinch_proto::{
-    AgentMetadata, AppUsage, Decision, DecisionAnswer, Harness, JobRun, MemoryPressure, Origin,
-    ProcessInfo, Request, Response, Settings, Spawn, Status, StoppedWorkload, Strain, StrainCause,
-    SystemMetrics, Workload,
+    AgentMetadata, AgentTool, AppUsage, Decision, DecisionAnswer, DiskReport, Harness, JobRun,
+    Leftover, LeftoverKind, MemoryPressure, Origin, ProcessInfo, Request, Response, Settings,
+    Spawn, Status, StoppedWorkload, Strain, StrainCause, SystemMetrics, Workload,
 };
 
 #[derive(Parser)]
@@ -143,6 +143,18 @@ enum Command {
         #[arg(value_parser = ["kill", "keep"])]
         answer: String,
     },
+    /// Show what coding agents left on disk (worktrees, scratch folders,
+    /// containers) and what Pinch can safely delete.
+    Disk {
+        #[command(subcommand)]
+        action: Option<DiskAction>,
+        /// Scan again and wait for it, instead of showing the last scan.
+        #[arg(long)]
+        refresh: bool,
+        /// Also list everything Pinch keeps, with the reason.
+        #[arg(long)]
+        all: bool,
+    },
     /// Print how agents should use pinch, for this version.
     Guide,
     /// Quit the engine (managed processes keep running).
@@ -152,6 +164,21 @@ enum Command {
         /// Install for every detected harness without asking.
         #[arg(long, short)]
         yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DiskAction {
+    /// Delete leftovers that `disk` lists. Each is checked again first:
+    /// worktrees go through `git worktree remove` and keep their branch,
+    /// folders go to the Trash, and containers keep their volumes.
+    Delete {
+        /// Leftovers by path or container name, as `disk` prints them.
+        #[arg(required_unless_present = "all")]
+        ids: Vec<String>,
+        /// Every leftover the last scan found safe to delete.
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -421,6 +448,15 @@ fn run() -> Result<()> {
             call(Request::Answer { decision, answer })?;
             println!("done");
         }
+        Command::Disk {
+            action: Some(DiskAction::Delete { ids, all }),
+            ..
+        } => delete(ids, all, json)?,
+        Command::Disk {
+            action: None,
+            refresh,
+            all,
+        } => disk(refresh, all, json)?,
         Command::Setup { yes } => setup::run(yes)?,
         Command::Guide => print!("{GUIDE}"),
         Command::Quit => {
@@ -951,6 +987,167 @@ fn print_table(processes: &[ProcessInfo]) {
             println!("  command: {}", p.command.join(" "));
         }
     }
+}
+
+fn disk_report(refresh: bool) -> Result<DiskReport> {
+    match call(Request::Disk { refresh })? {
+        Response::Disk { report } => Ok(report),
+        other => bail!("unexpected reply: {other:?}"),
+    }
+}
+
+fn disk(refresh: bool, all: bool, json: bool) -> Result<()> {
+    let previous = disk_report(false)?;
+    let before = previous.scanned_at_ms;
+    let mut report = disk_report(refresh)?;
+    if refresh {
+        if !json {
+            eprintln!(
+                "{}",
+                if previous.scanning {
+                    "Waiting for the scan in progress to finish measuring, then scanning again…"
+                } else {
+                    "Scanning agent folders…"
+                }
+            );
+        }
+        // Verdicts come first; sizes keep filling in afterwards.
+        while report.scanned_at_ms == before {
+            std::thread::sleep(Duration::from_millis(500));
+            report = disk_report(false)?;
+        }
+    }
+    if json {
+        print_json(&report);
+        return Ok(());
+    }
+    let Some(scanned) = report.scanned_at_ms else {
+        println!("No scan yet. Run with --refresh to scan now.");
+        return Ok(());
+    };
+    let home = std::env::var("HOME").unwrap_or_default();
+    let short = |path: &str| match path.strip_prefix(&home) {
+        Some(rest) if !home.is_empty() => format!("~{rest}"),
+        _ => path.to_string(),
+    };
+    let (deletable, kept): (Vec<&Leftover>, Vec<&Leftover>) =
+        report.leftovers.iter().partition(|l| l.deletable);
+    let total = |items: &[&Leftover]| {
+        let known = items.iter().filter_map(|l| l.freeable_bytes).sum::<u64>();
+        let unknown = items.iter().any(|l| l.freeable_bytes.is_none());
+        format!(
+            "{}{}",
+            bytes(known),
+            if unknown { "+ (measuring)" } else { "" }
+        )
+    };
+    println!(
+        "Agent leftovers · scanned {} ago\n",
+        duration(now_ms().saturating_sub(scanned))
+    );
+    let print = |items: &[&Leftover]| {
+        for l in items {
+            let kind = match l.kind {
+                LeftoverKind::Worktree => "worktree",
+                LeftoverKind::Folder => "folder",
+                LeftoverKind::Container => "container",
+            };
+            let tool = l.tool.map_or("", AgentTool::label);
+            println!(
+                "  {:>6}  {:<11} {:<9}  {}",
+                l.freeable_bytes.map_or_else(|| "…".into(), bytes),
+                tool,
+                kind,
+                short(&l.path)
+            );
+            println!("          {}", l.reasons.join(" · "));
+        }
+    };
+    println!(
+        "SAFE TO DELETE · {} · {}",
+        deletable.len(),
+        total(&deletable)
+    );
+    print(&deletable);
+    println!(
+        "\nKEPT · {} · {}{}",
+        kept.len(),
+        total(&kept),
+        if all { "" } else { "  (list them with --all)" }
+    );
+    if all {
+        print(&kept);
+    } else {
+        let mut why = BTreeMap::<String, usize>::new();
+        for l in &kept {
+            let headline = l.reasons.first().cloned().unwrap_or_default();
+            // "3 uncommitted changes" and "1 uncommitted change" read as one.
+            let key = headline.trim_start_matches(|c: char| c.is_ascii_digit() || c == ' ');
+            *why.entry(key.to_string()).or_default() += 1;
+        }
+        let mut why: Vec<_> = why.into_iter().collect();
+        why.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        for (reason, count) in why {
+            println!("  {count:>4}  {reason}");
+        }
+    }
+    for note in &report.notes {
+        println!("\nnote: {note}");
+    }
+    if !deletable.is_empty() {
+        let cli = pinch_client::installation::cli_name();
+        println!(
+            "\nDelete one with `{cli} disk delete <path>`, or all of them with `{cli} disk delete --all`."
+        );
+    }
+    Ok(())
+}
+
+fn delete(targets: Vec<String>, all: bool, json: bool) -> Result<()> {
+    let report = disk_report(false)?;
+    let home = std::env::var("HOME").unwrap_or_default();
+    // Accept what `disk` prints: a path (also with `~`), or a container's name.
+    let mut ids: Vec<String> = targets
+        .into_iter()
+        .map(|target| {
+            let expanded = match target.strip_prefix('~') {
+                Some(rest) => format!("{home}{rest}"),
+                None => target.clone(),
+            };
+            let expanded = expanded.trim_end_matches('/');
+            report
+                .leftovers
+                .iter()
+                .find(|l| l.id == expanded || l.path == expanded)
+                .map_or(target, |l| l.id.clone())
+        })
+        .collect();
+    if all {
+        ids.extend(
+            report
+                .leftovers
+                .into_iter()
+                .filter(|l| l.deletable)
+                .map(|l| l.id),
+        );
+    }
+    let Response::LeftoversDeleted { results } = call(Request::DeleteLeftovers { ids })? else {
+        bail!("unexpected reply");
+    };
+    if json {
+        print_json(&results);
+        return Ok(());
+    }
+    if results.is_empty() {
+        println!("Nothing to delete.");
+    }
+    for r in results {
+        match r.result {
+            Ok(done) => println!("{done}: {}", r.id),
+            Err(why) => println!("kept: {} ({why})", r.id),
+        }
+    }
+    Ok(())
 }
 
 fn bytes(n: u64) -> String {

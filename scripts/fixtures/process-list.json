@@ -436,5 +436,114 @@
     "web": "> storefront@1.0.0 dev\n> vite\n\n  VITE ready in 240 ms\n  \u279c  Local: http://localhost:3000/\n",
     "e2e": "> storefront@1.0.0 test:e2e\n> playwright test\n\nRunning 148 tests using 4 workers\n  \u2713  1 checkout.spec.ts:12 \u203a pays with card (8.1s)\n"
   },
-  "protocol_version": 11
+  "protocol_version": 12,
+  "disk": {
+    "scanned_at_ms": 1799999280000,
+    "scanning": false,
+    "notes": [],
+    "leftovers": [
+      {
+        "id": "/Users/me/.t3/worktrees/storefront/t3-8ce2663f",
+        "kind": "worktree",
+        "tool": "t3-code",
+        "path": "/Users/me/.t3/worktrees/storefront/t3-8ce2663f",
+        "project": "/workspaces/storefront",
+        "branch": "checkout-redesign",
+        "freeable_bytes": 1932735283,
+        "modified_ms": 1799222400000,
+        "deletable": true,
+        "reasons": [
+          "Its thread is settled",
+          "Every commit is on a remote"
+        ]
+      },
+      {
+        "id": "/Users/me/.codex/worktrees/4a82/api",
+        "kind": "worktree",
+        "tool": "codex",
+        "path": "/Users/me/.codex/worktrees/4a82/api",
+        "project": "/workspaces/api",
+        "branch": "fix-webhook-retries",
+        "freeable_bytes": 966367641,
+        "modified_ms": 1798012800000,
+        "deletable": true,
+        "reasons": [
+          "Its thread is archived",
+          "Branch fix-webhook-retries is merged"
+        ]
+      },
+      {
+        "id": "/private/tmp/claude-501/-Users-me--t3-worktrees-api-t3-31d6466e",
+        "kind": "folder",
+        "tool": "claude-code",
+        "path": "/private/tmp/claude-501/-Users-me--t3-worktrees-api-t3-31d6466e",
+        "project": "/Users/me/.t3/worktrees/api/t3-31d6466e",
+        "branch": null,
+        "freeable_bytes": 671088640,
+        "modified_ms": 1799481600000,
+        "deletable": true,
+        "reasons": [
+          "Session folder is gone",
+          "Session folder: /Users/me/.t3/worktrees/api/t3-31d6466e"
+        ]
+      },
+      {
+        "id": "4f1c0d2e9a7b",
+        "kind": "container",
+        "tool": "t3-code",
+        "path": "e2e-db-1",
+        "project": "/Users/me/.t3/worktrees/api/t3-3156ed96/e2e",
+        "branch": null,
+        "freeable_bytes": 249561088,
+        "modified_ms": null,
+        "deletable": true,
+        "reasons": [
+          "Stopped; folder is gone",
+          "Started from /Users/me/.t3/worktrees/api/t3-3156ed96/e2e"
+        ]
+      },
+      {
+        "id": "/Users/me/.t3/worktrees/website/t3-0a58d186",
+        "kind": "worktree",
+        "tool": "t3-code",
+        "path": "/Users/me/.t3/worktrees/website/t3-0a58d186",
+        "project": "/workspaces/website",
+        "branch": "pricing-copy",
+        "freeable_bytes": 1288490188,
+        "modified_ms": 1799827200000,
+        "deletable": false,
+        "reasons": [
+          "4 uncommitted changes"
+        ]
+      },
+      {
+        "id": "/Users/me/.t3/worktrees/api/t3-73fdefb0",
+        "kind": "worktree",
+        "tool": "t3-code",
+        "path": "/Users/me/.t3/worktrees/api/t3-73fdefb0",
+        "project": "/workspaces/api",
+        "branch": "rate-limits",
+        "freeable_bytes": 1181116006,
+        "modified_ms": 1800000000000,
+        "deletable": false,
+        "reasons": [
+          "Its thread is still open"
+        ]
+      },
+      {
+        "id": "/Users/me/.t3/worktrees/storefront/t3-2090f1ec",
+        "kind": "worktree",
+        "tool": "t3-code",
+        "path": "/Users/me/.t3/worktrees/storefront/t3-2090f1ec",
+        "project": "/workspaces/storefront",
+        "branch": null,
+        "freeable_bytes": 325058560,
+        "modified_ms": 1798704000000,
+        "deletable": false,
+        "reasons": [
+          "Has commits that no branch contains"
+        ]
+      }
+    ]
+  }
 }

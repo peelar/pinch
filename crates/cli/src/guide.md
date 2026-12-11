@@ -64,3 +64,10 @@ way, check `pinch load`: under "STOPPED BY THE USER" it lists what the user
 stopped, when, and whether the Mac was strained. The user stopped it on
 purpose. Don't rerun it unchanged: run a smaller part of it (fewer test
 workers, one package), or ask the user.
+
+## Disk
+
+`pinch disk` lists what agents left on disk: worktrees, chat scratch folders,
+session temporary folders, and stopped containers whose folder is gone. Each
+entry says whether Pinch can safely delete it and why. Deleting anything is the
+user's decision: run `pinch disk delete` only when the user asks you to.

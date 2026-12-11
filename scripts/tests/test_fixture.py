@@ -61,6 +61,16 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(busy.process("e2e")["status"]["state"], "exited")
         self.assertEqual(busy.dispatch({"type": "stop_workload", "id": "missing"})["type"], "error")
 
+    def test_delete_removes_only_deletable_leftovers(self):
+        report = self.data.dispatch({"type": "disk", "refresh": False})["report"]
+        kept = next(l for l in report["leftovers"] if not l["deletable"])
+        gone = next(l for l in report["leftovers"] if l["deletable"])
+        before = self.data.current()["disk"]["deletable_count"]
+        results = self.data.dispatch({"type": "delete_leftovers", "ids": [gone["id"], kept["id"]]})["results"]
+        self.assertIn("Ok", results[0]["result"])
+        self.assertIn("Err", results[1]["result"])
+        self.assertEqual(self.data.current()["disk"]["deletable_count"], before - 1)
+
     def test_unknown_commands_cannot_launch_real_processes(self):
         self.assertEqual(self.data.dispatch({"type": "run"})["type"], "error")
         self.assertEqual(self.data.dispatch({"type": "ensure"})["type"], "error")
