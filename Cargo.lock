@@ -2458,7 +2458,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pinch-cli"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2470,7 +2470,7 @@ dependencies = [
 
 [[package]]
 name = "pinch-client"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -2480,7 +2480,7 @@ dependencies = [
 
 [[package]]
 name = "pinch-engine"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -2495,7 +2495,7 @@ dependencies = [
 
 [[package]]
 name = "pinch-macos"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "block2 0.6.2",
  "libc",
@@ -2508,7 +2508,7 @@ dependencies = [
 
 [[package]]
 name = "pinch-proto"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2516,7 +2516,7 @@ dependencies = [
 
 [[package]]
 name = "pinch-ui"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

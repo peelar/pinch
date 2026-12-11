@@ -1,5 +1,13 @@
 # pinch
 
+## 0.7.1
+
+### Patch Changes
+
+- 9b80e2f: Keep the popover a menu bar app everywhere: it no longer brings itself to the
+  front when Pinch starts, and builds run outside Pinch.app no longer show a Dock
+  icon or a Command-Tab entry.
+
 ## 0.7.0
 
 ### Minor Changes
