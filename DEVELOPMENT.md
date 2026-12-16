@@ -1,7 +1,7 @@
 # Developing Pinch
 
 Setup, local previews, installation, and release tooling. For agent integration,
-see [agent instructions](docs/agent-instructions.md). Read [CLAUDE.md](CLAUDE.md)
+see [agent instructions](docs/agent-instructions.md). Read [AGENTS.md](AGENTS.md)
 for project conventions before editing code.
 
 ## Requirements
