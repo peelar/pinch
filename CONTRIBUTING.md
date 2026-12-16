@@ -8,7 +8,7 @@ may be closed; publishing the source does not imply a commitment to review them.
 Keep reports focused and remove credentials and sensitive logs.
 
 For setup, previews, required checks, and release tooling, see
-[DEVELOPMENT.md](DEVELOPMENT.md). Follow [CLAUDE.md](CLAUDE.md) for project conventions.
+[DEVELOPMENT.md](DEVELOPMENT.md). Follow [AGENTS.md](AGENTS.md) for project conventions.
 
 Every PR needs a Changeset for `pinch`, including documentation and tooling
 changes. Run `pnpm changeset`, choose the appropriate bump, and commit the
