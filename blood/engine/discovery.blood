@@ -1,0 +1,56 @@
+/// Which processes listen on which ports, and which ports are in use, from `lsof`: macOS ships it,
+/// and unlike `netstat` it reports the owning pid. Callers never see its commands or format.
+namespace pinchd.discovery
+
+priv fn run(state: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/sbin/lsof")
+    for a in ["-nP", "-iTCP", "-sTCP:$state", "-Fpn"] { std.sys.arg(mut cmd, a) }
+    let .Some(out) = (try std.sys.run_bytes(cmd, 64 << 20)).ok() else { return "" }
+    std.text.from_utf8_lossy(out.stdout[..])
+}
+
+/// The port after the last colon, if it is one.
+priv fn port_of(name: str) -> Option<u16> {
+    let .Some(at) = (try name.rfind(":")).ok() else { return .None }
+    let .Some(n) = (try std.text.parse_u64(name[at + 1..])).ok() else { return .None }
+    if n > 65535 { .None } else { .Some(n.to_u16()) }
+}
+
+pub fn parse_listeners(text: str) -> Vec<(u32, u16)> {
+    let out: Vec<(u32, u16)> = []
+    let pid: u32 = 0
+    for line in text.lines() {
+        if line.starts_with("p") {
+            pid = ((try std.text.parse_u64(line[1..])).ok() ?? 0).to_u32()
+        } else if line.starts_with("n") && port_of(line) is .Some(port) {
+            out.push((pid, port))
+        }
+    }
+    out
+}
+
+/// A listener's accepted connections carry its own port locally, so these tell whether anyone (a
+/// browser tab, a test run) is talking to a server.
+pub fn parse_connected(text: str) -> Set<u16> {
+    let out: Set<u16> = Set.new()
+    for line in text.lines() {
+        if !line.starts_with("n") { continue }
+        let end = (try line.find("->")).ok() ?? line.len()
+        let local = line[..end].clone()
+        if port_of(local) is .Some(port) { let _ = out.insert(port) }
+    }
+    out
+}
+
+/// `(pid, port)` for every TCP listener.
+pub fn listeners() -> Vec<(u32, u16)> needs { std.sys.Process } { parse_listeners(run("LISTEN")) }
+
+/// Local ports with an established connection.
+pub fn connected() -> Set<u16> needs { std.sys.Process } { parse_connected(run("ESTABLISHED")) }
+
+test "reads lsof's pid and address lines" {
+    let text = "p42\nf7\nn*:3000\nf8\nn[::1]:5173\np77\nf3\nn127.0.0.1:8080\nn*:*\n"
+    assert parse_listeners(text) == [(42, 3000), (42, 5173), (77, 8080)]
+    let connected = parse_connected("p42\nn127.0.0.1:3000->127.0.0.1:61000\nn[::1]:5173->[::1]:62000\n")
+    assert connected.len() == 2 && connected.contains(3000) && connected.contains(5173)
+}

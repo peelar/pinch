@@ -1,0 +1,39 @@
+/// One reading of one process: what `sysinfo` and libproc give the Rust engine.
+namespace pinchd
+
+pub struct Proc {
+    pub pid: u32
+    pub parent: Option<u32> = .None
+    pub pgid: u32 = 0
+    pub uid: u32 = 0
+    /// The kernel's record was readable; without it only the path and memory are known.
+    pub known: bool = true
+    pub name: str
+    pub exe: Option<str> = .None
+    pub command: Vec<str> = []
+    pub cwd: Option<str> = .None
+    pub started_at_s: u64 = 0
+    /// CPU time spent so far, in the kernel's clock ticks.
+    pub cpu_ticks: u64 = 0
+    /// Since the last sample: 100% is one full core. Zero unless it ran.
+    pub cpu_percent: f32 = 0.0
+    pub memory_bytes: u64 = 0
+    /// An agent CLI.
+    pub agent: bool = false
+    /// Started with browser automation flags.
+    pub automated: bool = false
+}
+
+pub fn cmp_f32(a: f32, b: f32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// `a - b`, or zero when `b` is larger.
+pub fn minus(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// The value for a key the caller took from the map itself; a missing key is a bug and stops here.
+pub fn at<K: std.Eq + std.Hash, V>(m: Map<K, V>, k: K) -> view V from { m } {
+    let i = m.index_of_opt(k) ?? m.len()
+    let all = m.values_view()
+    all[i]
+}

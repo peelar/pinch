@@ -1,0 +1,129 @@
+/// Where Pinch keeps its files, which installation is running, and which repository a folder is in.
+namespace pinch.home
+
+/// Why a request was turned down, in words for the user.
+pub struct Refused { pub message: str }
+
+/// One installation: a bundle may carry a variant name that gives it its own state and CLI name.
+pub struct Install { pub state: str, pub cli: str, pub user_home: str }
+
+pub fn Install.socket(i: Install) -> str { "${i.state}/pinchd.sock" }
+pub fn Install.logs(i: Install) -> str { "${i.state}/logs" }
+
+/// `PINCH_HOME` overrides the default `~/.pinch`.
+pub fn install() -> Install needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Refused } {
+    let exe = self_exe() ?? ""
+    let variant = read_variant(exe)?
+    let suffix = if variant is .Some(v) { "-$v" } else { "" }
+    let user_home = std.sys.Env.var("HOME") ?? ""
+    Install {
+        state: std.sys.Env.var("PINCH_HOME") ?? "$user_home/.pinch$suffix"
+        cli: "pinch$suffix"
+        user_home
+    }
+}
+
+/// The running program with symlinks resolved.
+pub fn self_exe() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let path = (try std.sys.Process.self_path()).ok()
+    let .Some(p) = path else { return .None }
+    .Some((try std.sys.Fs.resolve(p)).ok() ?? p.clone())
+}
+
+pub fn read_variant(exe: str) -> Option<str> needs { std.sys.Fs } fails { Refused } {
+    let .Some(dir) = pinch.paths.parent(exe) else { return .None }
+    let .Some(contents) = pinch.paths.parent(dir) else { return .None }
+    if pinch.paths.file_name(dir) != "MacOS" || pinch.paths.file_name(contents) != "Contents" { return .None }
+    let path = "$contents/Resources/pinch-variant"
+    if !exists(path) { return .None }
+    let .Some(text) = read(path) else { fail Refused { message: "cannot read $path" } }
+    let value = text.trim_matches("\n")
+    if !valid_variant(value) { fail Refused { message: "invalid variant in $path" } }
+    .Some(value)
+}
+
+/// Lowercase words joined by single dashes, so a variant cannot leave its own folder.
+pub fn valid_variant(value: str) -> bool {
+    if value.is_empty() || value.len() > 32 || !std.text.is_ascii_lower(value.byte(0)) { return false }
+    let last: u8 = '-'
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '-' && last == '-' { return false }
+        if b != '-' && !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) { return false }
+        last = b
+    }
+    last != '-'
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)).is_ok() }
+
+pub fn read(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(bytes) = (try std.sys.Fs.read(path)).ok() else { return .None }
+    .Some(std.text.from_utf8_lossy(bytes[..]))
+}
+
+/// Replace a file in one step, so a reader never sees half of it.
+pub fn replace(path: str, text: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())).is_ok()
+}
+
+pub struct Repo { pub root: Option<str> = .None, pub branch: Option<str> = .None }
+
+/// The path a worktree's `.git` file names.
+priv fn git_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(text) = read("$dir/.git") else { return .None }
+    let line = text.trim()
+    if !line.starts_with("gitdir:") { return .None }
+    let path = line[7..].trim()
+    .Some(if path.starts_with("/") { path } else { "$dir/$path" })
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind is .Dir
+}
+
+/// The checkout holding `start`, and the branch its HEAD names.
+pub fn find_repo(start: str) -> Repo needs { std.sys.Fs } {
+    let at: Option<str> = if start.starts_with("/") { .Some(start.clone()) } else { .None }
+    while at is .Some(dir) {
+        let git = if dir == "/" { "/.git" } else { "$dir/.git" }
+        if exists(git) {
+            let real: Option<str> = if is_dir(git) { .Some(git) } else { git_dir(dir) }
+            let branch: Option<str> = .None
+            if real is .Some(g) && read("$g/HEAD") is .Some(head) {
+                let line = head.trim()
+                if line.starts_with("ref: refs/heads/") { branch = .Some(line[16..].clone()) }
+            }
+            return Repo { root: .Some(dir.clone()), branch }
+        }
+        at = pinch.paths.parent(dir)
+    }
+    Repo {}
+}
+
+/// The main checkout `start` belongs to, shared by all of its worktrees: the parent of git's
+/// common directory. Submodules have no `commondir` and are their own project.
+pub fn project_root(start: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(dir) = find_repo(start).root else { return .None }
+    if is_dir("$dir/.git") { return .Some(dir) }
+    if git_dir(dir) is .Some(git) && read("$git/commondir") is .Some(common) {
+        let rel = common.trim()
+        let path = if rel.starts_with("/") { rel } else { "$git/$rel" }
+        if (try std.sys.Fs.resolve(path)).ok() is .Some(real) && pinch.paths.parent(real) is .Some(main) { return .Some(main.clone()) }
+    }
+    .Some(dir)
+}
+
+/// An I/O failure in the words the Rust engine uses.
+pub fn io_text(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "No such file or directory (os error 2)"
+        .Denied => "Permission denied (os error 13)"
+        .Exists => "File exists (os error 17)"
+        .NotDir => "Not a directory (os error 20)"
+        .IsDir => "Is a directory (os error 21)"
+        _ => e.kind.message()
+    }
+}

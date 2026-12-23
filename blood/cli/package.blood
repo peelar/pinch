@@ -1,0 +1,6 @@
+Package {
+    name: "pinch_cli"
+    entry: "pinch_cli.main"
+    deps: [Dep { name: "pinch", source: .Path { path: "../core" } }]
+    ffi: Ffi { symbols: ["getcwd"] }
+}

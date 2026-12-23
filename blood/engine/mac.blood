@@ -1,0 +1,274 @@
+/// What the macOS kernel says about processes, memory and CPU. The Rust engine reads the same
+/// calls through `sysinfo` and `libc`; this file matches their choices so readings agree.
+namespace pinchd.mac
+
+@derive(Copy) @repr(C) priv struct Bsd { words: [u32; 34] }
+@derive(Copy) @repr(C) priv struct Task { words: [u64; 12] }
+@derive(Copy) @repr(C) priv struct Paths { bytes: [u8; 2352] }
+@derive(Copy) @repr(C) priv struct Rusage { words: [u64; 37] }
+@derive(Copy) @repr(C) priv struct Mib { words: [i32; 3] }
+@derive(Copy) @repr(C) priv struct Counters { words: [u32; 38] }
+@derive(Copy) @repr(C) priv struct Swap { words: [u64; 4] }
+
+@target(os: "macos")
+pub shareable extern service Kernel {
+    fn list(kind: u32, of: u32, @ptr mut out: [i32], bytes: i32) -> i32 = "proc_listpids"
+    fn bsd(pid: i32, flavor: i32, arg: u64, mut out: Bsd, size: i32) -> i32 = "proc_pidinfo"
+    fn task(pid: i32, flavor: i32, arg: u64, mut out: Task, size: i32) -> i32 = "proc_pidinfo"
+    fn paths(pid: i32, flavor: i32, arg: u64, mut out: Paths, size: i32) -> i32 = "proc_pidinfo"
+    fn path(pid: i32, @ptr mut out: [u8], size: u32) -> i32 = "proc_pidpath"
+    fn rusage(pid: i32, flavor: i32, mut out: Rusage) -> i32 = "proc_pid_rusage"
+    fn args_size(mut mib: Mib, count: u32, none: u64, mut size: u64, new: u64, new_size: u64) -> i32 = "sysctl"
+    fn args(mut mib: Mib, count: u32, @ptr mut out: [u8], mut size: u64, new: u64, new_size: u64) -> i32 = "sysctl"
+    fn number(name: std.ffi.CStr, mut out: u64, mut size: u64, new: u64, new_size: u64) -> i32 = "sysctlbyname"
+    fn swap(name: std.ffi.CStr, mut out: Swap, mut size: u64, new: u64, new_size: u64) -> i32 = "sysctlbyname"
+    fn host() -> u32 = "mach_host_self"
+    fn statistics(host: u32, flavor: i32, mut out: Counters, mut count: u32) -> i32 = "host_statistics64"
+    fn uid() -> u32 = "getuid"
+    fn own_group() -> i32 = "getpgrp"
+    fn signal(pid: i32, sig: i32) -> i32 = "kill"
+    fn signal_group(pgid: i32, sig: i32) -> i32 = "killpg"
+    fn io_policy(kind: i32, scope: i32, policy: i32) -> i32 = "setiopolicy_np"
+    fn reap(pid: i32, mut status: i32, options: i32) -> i32 = "waitpid"
+}
+
+const PID_LIMIT: u64 = 16384
+pub const SIGKILL: i32 = 9
+pub const SIGTERM: i32 = 15
+
+/// The pids of every process (`kind` 1) or of one process group (`kind` 2).
+priv fn pids(kind: u32, of: u32) -> Vec<u32> needs { Kernel } {
+    let room: Vec<i32> = Vec.filled(PID_LIMIT, 0i32)
+    let bytes = Kernel.list(kind, of, mut room[..], (PID_LIMIT * 4).to_i32())
+    let out: Vec<u32> = []
+    if bytes <= 0 { return out }
+    for i in 0..bytes.to_u64() / 4 {
+        if room[i] > 0 { out.push(room[i].to_u32()) }
+    }
+    out
+}
+
+/// What the kernel's process record holds and Pinch needs.
+@derive(Copy)
+pub struct Record { pub parent: Option<u32>, pub pgid: u32, pub uid: u32, pub started_at_s: u64 }
+
+pub fn record(pid: u32) -> Option<Record> needs { Kernel } {
+    let b = Bsd { words: [0u32; 34] }
+    if Kernel.bsd(pid.to_i32(), 3, 0, mut b, 136) != 136 { return .None }
+    let w = b.words
+    .Some(Record {
+        parent: if w[4] == 0 { .None } else { .Some(w[4]) }
+        pgid: w[25], uid: w[5], started_at_s: w[30].to_u64() | (w[31].to_u64() << 32)
+    })
+}
+
+/// Processes currently in a process group, with their start times.
+pub fn group_members(pgid: u32) -> Vec<(u32, u64)> needs { Kernel } {
+    let out: Vec<(u32, u64)> = []
+    for pid in pids(2, pgid) {
+        if record(pid) is .Some(r) && r.pgid == pgid { out.push((pid, r.started_at_s)) }
+    }
+    out
+}
+
+/// Text up to the first NUL, starting at `from`.
+priv fn text_at(bytes: [u8], from: u64) -> str {
+    let end = from
+    while end < bytes.len() && bytes[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(bytes[from..end])
+}
+
+priv fn program_path(pid: u32) -> Option<str> needs { Kernel } {
+    let room: Vec<u8> = Vec.filled(4096, 0u8)
+    let len = Kernel.path(pid.to_i32(), mut room[..], 4096)
+    if len <= 0 { return .None }
+    .Some(std.text.from_utf8_lossy(room[..len.to_u64()]))
+}
+
+/// The program path and arguments a process was started with. The kernel returns the environment
+/// after them, which may hold secrets, so nothing past the last argument is read.
+priv fn arguments(pid: u32) -> Option<(str, Vec<str>)> needs { Kernel } {
+    let mib = Mib { words: [1, 49, pid.to_i32()] }
+    let size: u64 = 0
+    if Kernel.args_size(mut mib, 3, 0, mut size, 0, 0) != 0 || size < 4 { return .None }
+    let room: Vec<u8> = Vec.filled(size, 0u8)
+    if Kernel.args(mut mib, 3, mut room[..], mut size, 0, 0) != 0 || size < 4 { return .None }
+    let data = room[..std.num.min(size, room.len())]
+    let left = data[0].to_u32() | (data[1].to_u32() << 8) | (data[2].to_u32() << 16) | (data[3].to_u32() << 24)
+    let exe = text_at(data, 4)
+    let command: Vec<str> = []
+    let i: u64 = 4
+    while i < data.len() && data[i] != 0 { i += 1 }
+    while left > 0 {
+        while i < data.len() && data[i] == 0 { i += 1 }
+        if i >= data.len() { break }
+        command.push(text_at(data, i))
+        while i < data.len() && data[i] != 0 { i += 1 }
+        left -= 1
+    }
+    .Some((exe, command))
+}
+
+priv fn working_directory(pid: u32) -> Option<str> needs { Kernel } {
+    let p = Paths { bytes: [0u8; 2352] }
+    if Kernel.paths(pid.to_i32(), 9, 0, mut p, 2352) < 1 { return .None }
+    // `vst_dev` of the current directory is zero when there is none to report.
+    if p.bytes[0] == 0 && p.bytes[1] == 0 && p.bytes[2] == 0 && p.bytes[3] == 0 { return .None }
+    .Some(text_at(p.bytes[..], 152))
+}
+
+/// Memory as Activity Monitor reports it, or the resident size when that is not ours to read.
+priv fn memory(pid: u32, resident: u64) -> u64 needs { Kernel } {
+    let r = Rusage { words: [0u64; 37] }
+    if Kernel.rusage(pid.to_i32(), 2, mut r) == 0 { r.words[9] } else { resident }
+}
+
+/// The CPU time a process has used, in clock ticks, and its resident memory.
+priv fn usage(pid: u32) -> (u64, u64) needs { Kernel } {
+    let t = Task { words: [0u64; 12] }
+    if Kernel.task(pid.to_i32(), 4, 0, mut t, 96) != 96 { return (0, 0) }
+    (t.words[2] + t.words[3], t.words[1])
+}
+
+/// Read one process from scratch. A process that has no name to show is not kept.
+pub fn process(pid: u32) -> Option<pinchd.Proc> needs { Kernel } {
+    let known = record(pid)
+    let started: Option<(str, Vec<str>)> = if known.is_some() { arguments(pid) } else { .None }
+    let command: Vec<str> = []
+    let exe: str = ""
+    match started {
+        .Some((path, args)) => {
+            exe = path.clone()
+            command = args.clone()
+        }
+        .None => {
+            let .Some(path) = program_path(pid) else { return .None }
+            exe = path
+        }
+    }
+    let name = pinch.paths.file_name(exe)
+    let (ticks, resident) = usage(pid)
+    let agent = pinchd.workloads.agent_label(name, command).is_some()
+    let automated = pinchd.apps.is_automated(command)
+    let p = pinchd.Proc {
+        pid, known: known.is_some(), name, exe: .Some(exe), command, cwd: working_directory(pid)
+        cpu_ticks: ticks, memory_bytes: memory(pid, resident), agent, automated
+    }
+    if known is .Some(r) {
+        p.parent = r.parent
+        p.pgid = r.pgid
+        p.uid = r.uid
+        p.started_at_s = r.started_at_s
+    }
+    .Some(p)
+}
+
+/// Bring `procs` up to date with every running process. Paths and arguments are read once per
+/// process; `elapsed_ns` is the time since the last call, or zero for the first.
+pub fn refresh(mut procs: Map<u32, pinchd.Proc>, elapsed_ns: u64) needs { Kernel } {
+    let next: Map<u32, pinchd.Proc> = Map.new()
+    for pid in pids(1, 0) {
+        let r = record(pid)
+        let kept: Option<pinchd.Proc> = .None
+        if r is .Some(now) && procs.get_view(pid) is .Some(old) && old.known && old.started_at_s == now.started_at_s {
+            let p: pinchd.Proc = old.to_owned()
+            p.parent = now.parent
+            p.pgid = now.pgid
+            p.uid = now.uid
+            if p.command.is_empty() && arguments(pid) is .Some((_, args)) { p.command = args.clone() }
+            if p.cwd.is_none() { p.cwd = working_directory(pid) }
+            let (ticks, resident) = usage(pid)
+            let spent = pinchd.minus(ticks, p.cpu_ticks)
+            // Less than a millisecond of work since the last look counts as idle.
+            let ran = to_ms(ticks) > to_ms(p.cpu_ticks) && p.cpu_ticks > 0
+            p.cpu_percent = if elapsed_ns > 0 && ran { percent(spent, elapsed_ns) } else { 0.0 }
+            p.cpu_ticks = ticks
+            p.memory_bytes = memory(pid, resident)
+            kept = .Some(p)
+        } else {
+            kept = process(pid)
+        }
+        if kept is .Some(p) { next.insert(pid, p.clone()) }
+    }
+    procs = next
+}
+
+/// One full core is 100%. Apple silicon counts CPU time in ticks of 125/3 ns.
+priv fn percent(ticks: u64, elapsed_ns: u64) -> f32 {
+    (ticks.to_f64() * TICK_NS / elapsed_ns.to_f64() * 100.0).to_f32()
+}
+
+const TICK_NS: f64 = 125.0 / 3.0
+
+priv fn to_ms(ticks: u64) -> u64 { ticks / 24_000 }
+
+/// Busy and total CPU ticks since the Mac started, over all cores.
+@derive(Copy)
+pub struct CpuTicks { pub busy: u64 = 0, pub total: u64 = 0 }
+
+pub fn cpu_ticks() -> CpuTicks needs { Kernel } {
+    let c = Counters { words: [0u32; 38] }
+    let count: u32 = 4
+    if Kernel.statistics(Kernel.host(), 3, mut c, mut count) != 0 { return CpuTicks {} }
+    let w = c.words
+    let idle = w[2].to_u64()
+    let busy = w[0].to_u64() + w[1].to_u64() + w[3].to_u64()
+    CpuTicks { busy, total: busy + idle }
+}
+
+priv fn number(name: std.ffi.CStr) -> u64 needs { Kernel } {
+    let value: u64 = 0
+    let size: u64 = 8
+    if Kernel.number(name, mut value, mut size, 0, 0) == 0 { value } else { 0 }
+}
+
+/// Memory, swap and the kernel's own judgement of memory pressure. High "used" alone is normal,
+/// because macOS keeps memory busy with caches and compression.
+pub fn system(now_ms: u64) -> pinch.proto.SystemMetrics needs { Kernel } {
+    let c = Counters { words: [0u32; 38] }
+    let count: u32 = 38
+    let m = pinch.proto.SystemMetrics { sampled_at_ms: now_ms, memory_total_bytes: number(c"hw.memsize") }
+    if Kernel.statistics(Kernel.host(), 4, mut c, mut count) == 0 {
+        let w = c.words
+        let page = number(c"hw.pagesize")
+        // internal - purgeable + wired + held by the compressor
+        m.memory_used_bytes = (pinchd.minus(w[35].to_u64(), w[22].to_u64()) + w[3].to_u64() + w[32].to_u64()) * page
+        m.memory_available_bytes = (w[1].to_u64() + w[2].to_u64() + w[0].to_u64()) * page
+    }
+    let s = Swap { words: [0u64; 4] }
+    let size: u64 = 32
+    if Kernel.swap(c"vm.swapusage", mut s, mut size, 0, 0) == 0 {
+        m.swap_used_bytes = pinchd.minus(s.words[0], s.words[1])
+    }
+    m.memory_pressure = match number(c"kern.memorystatus_vm_pressure_level") {
+        1 => .Some(.Normal)
+        2 => .Some(.Warning)
+        4 => .Some(.Critical)
+        _ => .None
+    }
+    m
+}
+
+pub fn uid() -> u32 needs { Kernel } { Kernel.uid() }
+pub fn own_group() -> u32 needs { Kernel } { Kernel.own_group().to_u32() }
+
+/// Whether a signal could be sent. Signal 0 only asks whether the process is there.
+pub fn signal(pid: u32, sig: i32) -> bool needs { Kernel } { Kernel.signal(pid.to_i32(), sig) == 0 }
+pub fn signal_group(pgid: u32, sig: i32) -> bool needs { Kernel } { Kernel.signal_group(pgid.to_i32(), sig) == 0 }
+
+/// Ask macOS to put this thread's disk reads behind everyone else's, so a scan never slows the
+/// user's own work. Threads are reused, so whoever turns it on turns it off again.
+pub fn throttle_disk(on: bool) needs { Kernel } { let _ = Kernel.io_policy(0, 1, if on { 3 } else { 0 }) }
+
+/// How a child of ours ended.
+@derive(Copy)
+pub enum Ended { NotYet, Code(i32), Signalled }
+
+/// Collect a child that has exited, so it does not linger as a zombie.
+pub fn reap(pid: u32) -> Ended needs { Kernel } {
+    let status: i32 = 0
+    let got = Kernel.reap(pid.to_i32(), mut status, 1)
+    if got == 0 { return .NotYet }
+    if got > 0 && status & 0x7f == 0 { return .Code((status >> 8) & 0xff) }
+    .Signalled
+}

@@ -1,0 +1,388 @@
+/// One look at the whole Mac every two seconds: what each process uses, which servers listen, which
+/// workloads run, and whether a server has been quiet long enough to ask about it.
+namespace pinchd.sampler
+
+/// What a workload keeps from when Pinch first saw it, while its parents were alive.
+priv struct Known { id: str, started_by: Option<str> }
+
+pub struct Sampler {
+    pub own_bundle: Option<str>
+    pub procs: Map<u32, pinchd.Proc>
+    pub cpu: pinchd.mac.CpuTicks = pinchd.mac.CpuTicks {}
+    pub sampled_ns: u64 = 0
+    /// Process trees of servers the list already shows, from the last look.
+    pub servers: Set<u32>
+    pub strain: pinchd.workloads.StrainTracker = pinchd.workloads.StrainTracker {}
+    /// Each workload by its root process group.
+    pub known: Map<u32, Known>
+}
+
+/// How many workloads to keep, by CPU and by memory each.
+const LIMIT: u64 = 12
+/// A shorter interval gives no usable whole-computer CPU reading.
+const MIN_INTERVAL_NS: u64 = 200_000_000
+
+pub fn new(own_bundle: Option<str>) -> Sampler needs { std.sys.Clock, pinchd.mac.Kernel } {
+    let s = Sampler { own_bundle: own_bundle.clone(), procs: Map.new(), servers: Set.new(), known: Map.new() }
+    let _ = look(mut s)
+    s
+}
+
+/// Refresh every process and the system counters.
+priv fn look(mut s: Sampler) -> pinch.proto.SystemMetrics needs { std.sys.Clock, pinchd.mac.Kernel } {
+    let now = std.sys.Clock.now()
+    let elapsed = if s.sampled_ns == 0 { 0 } else { now - s.sampled_ns }
+    let cpu = pinchd.mac.cpu_ticks()
+    let system = pinchd.mac.system(pinch.home.now_ms())
+    let total = pinchd.minus(cpu.total, s.cpu.total)
+    if elapsed >= MIN_INTERVAL_NS && total > 0 {
+        system.cpu_percent = .Some((pinchd.minus(cpu.busy, s.cpu.busy).to_f64() / total.to_f64() * 100.0).to_f32())
+    }
+    pinchd.mac.refresh(mut s.procs, elapsed)
+    s.cpu = cpu
+    s.sampled_ns = now
+    system
+}
+
+/// What one look found, ready to go into the registry.
+pub struct Seen {
+    pub now: u64
+    pub listeners: Vec<(u32, u16)>
+    pub connected: Set<u16>
+    pub system: pinch.proto.SystemMetrics
+    pub strain: Option<pinch.proto.Strain>
+    pub apps: Vec<pinch.proto.AppUsage>
+    pub workloads: Vec<pinchd.registry.Listed>
+    pub children: Map<u32, Vec<u32>>
+}
+
+pub fn measure(mut s: Sampler, home: str, listeners: Vec<(u32, u16)>, connected: Set<u16>) -> Seen
+    needs { std.sys.Fs, std.sys.Clock, pinchd.mac.Kernel } {
+    let system = look(mut s)
+    let now = pinch.home.now_ms()
+    let strain = s.strain.update(system, now)
+    let found = pinchd.workloads.find(s.procs, pinchd.mac.own_group(), pinchd.mac.uid())
+    let skip = s.servers.clone()
+    for w in found { for pid in w.pids { let _ = skip.insert(pid) } }
+    let apps = pinchd.apps.top_apps(s.procs, skip, s.own_bundle, home)
+
+    // Each workload keeps its id and starter after the shell that started it exits.
+    let known: Map<u32, Known> = Map.new()
+    for w in found {
+        let root = w.groups[0].clone()
+        let k = s.known.get_cloned(root.pgid) ?? Known {
+            id: "w:${root.pgid}:${root.members[0].1}", started_by: starter(s.procs, w.origin)
+        }
+        known.insert(root.pgid, k)
+    }
+    s.known = known
+    let workloads: Vec<pinchd.registry.Listed> = []
+    for w in heaviest(found) {
+        let k = pinchd.at(s.known, w.groups[0].pgid)
+        workloads.push(pinchd.registry.Listed { workload: describe(s.procs, w, k.id, k.started_by), groups: w.groups.clone() })
+    }
+    let children: Map<u32, Vec<u32>> = Map.new()
+    for p in s.procs.values_view() { if p.parent is .Some(up) { children.push_entry(up, p.pid) } }
+    Seen { now, listeners: listeners.clone(), connected: connected.clone(), system, strain, apps, workloads, children }
+}
+
+/// The heaviest workloads by memory, then those that qualify only by CPU. `found` is by memory.
+priv fn heaviest(found: Vec<pinchd.workloads.Found>) -> Vec<pinchd.workloads.Found> {
+    let out: Vec<pinchd.workloads.Found> = []
+    for i in 0..std.num.min(found.len(), LIMIT) { out.push(found[i].clone()) }
+    let by_cpu: Vec<(f32, u64)> = []
+    for i in 0..found.len() { if found[i].cpu_percent > 0.0 { by_cpu.push((found[i].cpu_percent, i)) } }
+    by_cpu.sort_by() { a, b => pinchd.cmp_f32(b.0, a.0) }
+    for i in 0..std.num.min(by_cpu.len(), LIMIT) {
+        if by_cpu[i].1 >= LIMIT { out.push(found[by_cpu[i].1].clone()) }
+    }
+    out
+}
+
+/// The agent a workload ran under, or else the app: walk up from the process that started it.
+priv fn starter(procs: Map<u32, pinchd.Proc>, origin: u32) -> Option<str> {
+    let .Some(first) = procs.get_view(origin) else { return .None }
+    let current = first.parent
+    let app: Option<str> = .None
+    for _ in 0..64 {
+        let .Some(pid) = current else { break }
+        if pid <= 1 { break }
+        let .Some(p) = procs.get_view(pid) else { return .None }
+        if pinchd.workloads.agent_label(p.name, p.command) is .Some(agent) { return .Some(agent.clone()) }
+        if app.is_none() && pinchd.apps.program_app(p.exe.clone() ?? "") is .Some(bundle) { app = .Some(pinch.paths.app_name(bundle)) }
+        current = if p.parent == .Some(pid) { .None } else { p.parent }
+    }
+    app
+}
+
+/// The nearest ancestor that is an app.
+priv fn ancestor_app(procs: Map<u32, pinchd.Proc>, pid: u32) -> Option<str> {
+    let current = pinchd.at(procs, pid).parent
+    for _ in 0..64 {
+        let .Some(at) = current else { return .None }
+        let .Some(p) = procs.get_view(at) else { return .None }
+        if pinchd.apps.program_app(p.exe.clone() ?? "") is .Some(bundle) { return .Some(bundle.clone()) }
+        if p.parent == .Some(at) { return .None }
+        current = p.parent
+    }
+    .None
+}
+
+priv fn describe(procs: Map<u32, pinchd.Proc>, w: pinchd.workloads.Found, id: str, started_by: Option<str>) -> pinch.proto.Workload
+    needs { std.sys.Fs } {
+    let p = pinchd.at(procs, w.representative)
+    let cwd = p.cwd.clone() ?? ""
+    let repo = pinch.home.find_repo(cwd)
+    pinch.proto.Workload {
+        id: id.clone(), name: pinchd.workloads.command_name(p.command, p.name), command: p.command.clone(), cwd
+        project: if repo.root is .Some(r) { pinch.home.project_root(r) } else { .None }
+        repo: repo.root.clone(), branch: repo.branch.clone(), started_by: started_by.clone(), process: .None
+        process_count: w.pids.len().to_u32(), cpu_percent: w.cpu_percent, memory_bytes: w.memory_bytes
+        started_at_ms: w.started_at_s * 1000
+    }
+}
+
+/// A process and everything below it.
+priv fn descendants(children: Map<u32, Vec<u32>>, root: u32) -> Set<u32> {
+    let seen: Set<u32> = Set.new()
+    let _ = seen.insert(root)
+    let stack: Vec<u32> = [root]
+    while (try stack.pop()).ok() is .Some(at) {
+        let .Some(below) = children.get_view(at) else { continue }
+        for child in below[..] { if seen.insert(child) { stack.push(child) } }
+    }
+    seen
+}
+
+priv fn tree_usage(procs: Map<u32, pinchd.Proc>, tree: Set<u32>) -> pinch.proto.Metrics {
+    let cpu: f32 = 0.0
+    let memory: u64 = 0
+    for pid in tree.items_view() {
+        let .Some(p) = procs.get_view(pid) else { continue }
+        cpu += p.cpu_percent
+        memory += p.memory_bytes
+    }
+    pinch.proto.Metrics { cpu_percent: cpu, memory_bytes: memory }
+}
+
+priv fn sorted_ports(ports: Vec<u16>) -> Vec<u16> {
+    let all = ports.clone()
+    all.sort()
+    let out: Vec<u16> = []
+    for p in all { if out.is_empty() || out[out.len() - 1] != p { out.push(p) } }
+    out
+}
+
+priv fn talking(ports: Vec<u16>, connected: Set<u16>) -> bool {
+    for p in ports { if connected.contains(p) { return true } }
+    false
+}
+
+/// Put a look into the registry: update managed processes, list discovered servers, and evaluate
+/// the staleness rule. Returns the process trees of every server on the list.
+pub fn apply(mut r: pinchd.registry.Registry, procs: Map<u32, pinchd.Proc>, seen: Seen, stale_after_ms: u64) -> Set<u32> needs { std.sys.Fs } {
+    let now = seen.now
+    r.system = seen.system
+    r.apps = seen.apps.clone()
+    r.strain = seen.strain
+    r.workloads = seen.workloads.clone()
+    // Workloads started through Pinch take its name and attribution.
+    for w in mut r.workloads {
+        for e in r.entries {
+            if !e.info.status.is_alive() || e.info.pid != .Some(w.groups[0].pgid) { continue }
+            w.workload.process = .Some(e.info.id.clone())
+            w.workload.name = e.info.name.clone()
+            if e.info.agent is .Some(a) { w.workload.started_by = .Some(a.harness.label()) }
+            break
+        }
+    }
+
+    let changed = false
+    let active = false
+    let servers: Set<u32> = Set.new()
+    for i in 0..r.entries.len() {
+        if !r.entries[i].info.status.is_alive() { continue }
+        let .Some(root) = r.entries[i].info.pid else { continue }
+        let live = procs_match(procs, root, r.entries[i].start_time_s)
+        if !live {
+            // Adopted from an earlier engine, so there is no exit code to collect.
+            if waiting(r, r.entries[i].info.id) { continue }
+            pinchd.registry.mark_gone(mut r.entries[i], .None)
+            let id = r.entries[i].info.id.clone()
+            pinchd.registry.drop_decisions(mut r, id)
+            changed = true
+            continue
+        }
+        let tree = descendants(seen.children, root)
+        for pid in tree.items_view() { let _ = servers.insert(pid) }
+        let ports: Vec<u16> = []
+        for (pid, port) in seen.listeners { if tree.contains(pid) { ports.push(port) } }
+        let used = tree_usage(procs, tree)
+        let before = r.entries[i].info.peak ?? pinch.proto.Metrics { cpu_percent: 0.0, memory_bytes: 0 }
+        r.entries[i].info.metrics = .Some(used)
+        r.entries[i].info.peak = .Some(pinch.proto.Metrics {
+            cpu_percent: if used.cpu_percent > before.cpu_percent { used.cpu_percent } else { before.cpu_percent }
+            memory_bytes: std.num.max(used.memory_bytes, before.memory_bytes)
+        })
+        r.entries[i].info.ports = sorted_ports(ports)
+        r.entries[i].info.last_output_ms = modified_ms(r.entries[i].info.log_path)
+        // Recent use holds off suggestions even after a connection closes.
+        if talking(r.entries[i].info.ports, seen.connected) || used.cpu_percent >= 5.0 {
+            r.entries[i].last_activity_ms = now
+            active = true
+        }
+    }
+    if judge(mut r, seen, stale_after_ms) { changed = true }
+    if forget(mut r, now) { changed = true }
+    r.unmanaged = discover(r, procs, seen, mut servers)
+
+    let live: Vec<str> = []
+    for id in r.recognized { if still_there(procs, id) { live.push(id.clone()) } }
+    r.recognized = live
+    if changed || (active && pinchd.minus(now, r.activity_saved_ms) >= 30_000) {
+        r.activity_saved_ms = now
+        pinchd.registry.save(r)
+    }
+    servers
+}
+
+priv fn procs_match(procs: Map<u32, pinchd.Proc>, pid: u32, start: u64) -> bool {
+    let .Some(p) = procs.get_view(pid) else { return false }
+    start == 0 || p.started_at_s == start
+}
+
+/// Whether the engine will still collect this process's exit code.
+priv fn waiting(r: pinchd.registry.Registry, id: str) -> bool {
+    for (child, _) in r.children { if child == id { return true } }
+    false
+}
+
+priv fn modified_ms(path: Option<str>) -> Option<u64> needs { std.sys.Fs } {
+    let .Some(p) = path else { return .None }
+    let .Some(st) = (try std.sys.Fs.stat(p)).ok() else { return .None }
+    .Some((st.modified.ns / 1_000_000).to_u64())
+}
+
+/// Ask about a server only after a full quiet interval across output, connections, CPU and ensure.
+priv fn judge(mut r: pinchd.registry.Registry, seen: Seen, stale_after_ms: u64) -> bool {
+    let changed = false
+    for i in 0..r.entries.len() {
+        let info = r.entries[i].info.clone()
+        if !info.status.is_alive() || info.origin != .Managed { continue }
+        let last = std.num.max(std.num.max(info.last_output_ms ?? 0, info.started_at_ms), r.entries[i].last_activity_ms)
+        let silent = pinchd.minus(seen.now, last)
+        let stale = silent >= stale_after_ms && !talking(info.ports, seen.connected) && !r.entries[i].kept
+        let asked = false
+        for d in r.decisions { if d.process == info.id { asked = true } }
+        if stale && !asked {
+            r.counter += 1
+            let port = if info.ports.is_empty() { "" } else { " (:${info.ports[0]})" }
+            r.decisions.push(pinch.proto.Decision {
+                id: "d${pinchd.registry.hex(seen.now & 0xffff_ffff)}${pinchd.registry.hex(r.counter)}"
+                process: info.id.clone(), process_name: info.name.clone()
+                reason: "${info.name}$port: no activity observed for ${human_duration(silent)}. ${memory_estimate(info.metrics)}"
+                created_at_ms: seen.now, quiet_since_ms: .Some(last)
+            })
+            r.entries[i].info.status = .Stale
+            changed = true
+        } else if !stale && (asked || info.status == .Stale) {
+            r.entries[i].info.status = .Running
+            pinchd.registry.drop_decisions(mut r, info.id)
+            changed = true
+        }
+    }
+    changed
+}
+
+const MAX_EXITED: u64 = 30
+
+/// Forget exited processes after a day, and cap how many are remembered, oldest first.
+priv fn forget(mut r: pinchd.registry.Registry, now: u64) -> bool {
+    let day_ago = pinchd.minus(now, pinchd.registry.DAY_MS)
+    let recent: Vec<pinchd.registry.Entry> = []
+    let dead: u64 = 0
+    for e in r.entries {
+        let alive = e.info.status.is_alive()
+        if !alive && std.num.max(e.info.last_output_ms ?? 0, e.info.started_at_ms) < day_ago { continue }
+        if !alive { dead += 1 }
+        recent.push(e.clone())
+    }
+    let excess = pinchd.minus(dead, MAX_EXITED)
+    let kept: Vec<pinchd.registry.Entry> = []
+    for e in recent {
+        if excess > 0 && !e.info.status.is_alive() { excess -= 1; continue }
+        kept.push(e.clone())
+    }
+    if kept.len() == r.entries.len() { return false }
+    r.entries = kept
+    true
+}
+
+const SERVERS: [str; 9] = ["node", "bun", "deno", "ruby", "php", "uvicorn", "gunicorn", "next-server", "vite"]
+
+priv fn looks_like_dev_server(name: str) -> bool {
+    let lower = std.text.lower(name)
+    if lower.starts_with("python") { return true }
+    for server in SERVERS { if lower == server { return true } }
+    false
+}
+
+/// Dev-looking listeners that Pinch did not start. Their process trees are added to `servers`.
+priv fn discover(r: pinchd.registry.Registry, procs: Map<u32, pinchd.Proc>, seen: Seen, mut servers: Set<u32>) -> Vec<pinch.proto.ProcessInfo>
+    needs { std.sys.Fs } {
+    let by_pid: Map<u32, Vec<u16>> = Map.new()
+    for (pid, port) in seen.listeners { if !servers.contains(pid) { by_pid.push_entry(pid, port) } }
+    let out: Vec<pinch.proto.ProcessInfo> = []
+    for pid in by_pid.keys_view() {
+        let .Some(p) = procs.get_view(pid) else { continue }
+        if !looks_like_dev_server(p.name) { continue }
+        let tree = descendants(seen.children, pid)
+        for below in tree.items_view() { let _ = servers.insert(below) }
+        let ports = sorted_ports(pinchd.at(by_pid, pid).to_owned())
+        let cwd = p.cwd.clone() ?? ""
+        let kind = pinch.proto.ProcessKind.from_exe(p.name)
+        let repo = pinch.home.find_repo(cwd)
+        let bundle = pinchd.apps.program_app(p.exe.clone() ?? "")
+        for arg in p.command { if bundle.is_none() { bundle = pinchd.apps.program_app(arg) } }
+        let parent: Option<str> = .None
+        if p.parent is .Some(up) && procs.get_view(up) is .Some(q) { parent = q.exe.clone() }
+        let app = pinchd.apps.owning_app(p.exe, parent, repo.root.is_some(), r.install.user_home)
+        let label = kind.label()
+        if repo.root is .Some(root) { label = pinch.paths.last_component(root) }
+        if bundle is .Some(b) { label = pinch.paths.app_name(b) }
+        if app is .Some(a) { label = pinch.paths.app_name(a) }
+        out.push(pinch.proto.ProcessInfo {
+            id: "pid:$pid:${p.started_at_s}", name: "$label:${ports[0]}", kind, origin: .Unmanaged, status: .Running
+            command: p.command.clone(), cwd, executable: p.exe.clone(), app_bundle: bundle
+            launcher_app: ancestor_app(procs, pid), app, repo: repo.root.clone(), branch: repo.branch.clone(), owner: .None
+            pid: .Some(pid), ports, started_at_ms: p.started_at_s * 1000, last_output_ms: .None, log_path: .None
+            metrics: .Some(tree_usage(procs, tree))
+        })
+    }
+    out.sort_by() { a, b => a.ports[0].cmp(b.ports[0]) }
+    out
+}
+
+/// Whether the process behind an id such as `pid:42:1700000000` still runs.
+priv fn still_there(procs: Map<u32, pinchd.Proc>, id: str) -> bool {
+    let parts = std.text.split(id, ":")
+    if parts.len() < 3 { return false }
+    let .Some(pid) = (try std.text.parse_u64(parts[1])).ok() else { return false }
+    let .Some(start) = (try std.text.parse_u64(parts[2])).ok() else { return false }
+    procs.get_view(pid.to_u32()) is .Some(p) && p.started_at_s == start
+}
+
+pub fn human_duration(ms: u64) -> str {
+    if ms < 60_000 { return "${ms / 1000}s" }
+    let minutes = ms / 60_000
+    let (h, m) = (minutes / 60, minutes % 60)
+    if h == 0 { "${m}m" } else if m == 0 { "${h}h" } else { "${h}h ${m}m" }
+}
+
+priv fn memory_estimate(metrics: Option<pinch.proto.Metrics>) -> str {
+    if metrics is .Some(m) && m.memory_bytes > 0 {
+        let mb = std.text.fmt_f64_fixed(m.memory_bytes.to_f64() / 1_048_576.0, 0)
+        return "About $mb MB RAM in its process tree could be freed by stopping it."
+    }
+    "Stop it to release its resources?"
+}

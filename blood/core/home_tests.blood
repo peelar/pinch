@@ -1,0 +1,33 @@
+namespace pinch.home
+
+test "variants cannot escape their state or bundle paths" {
+    for value in ["proactive", "ui-test", "pr-123"] { assert valid_variant(value) }
+    for value in ["", "../stable", "Stable", "a/b", "a--b", "a-", "-a", "1test", "a b", "ü", "abcdefghijklmnopqrstuvwxyz1234567"] {
+        assert !valid_variant(value)
+    }
+}
+
+priv fn worktrees() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = "/tmp/pinch-blood-project"
+    let _ = try std.sys.Fs.remove_tree(root)
+    std.sys.Fs.make_dir_all("$root/main/.git/worktrees/feature")?
+    std.sys.Fs.make_dir_all("$root/main/src")?
+    std.sys.Fs.make_dir_all("$root/worktrees/feature/src")?
+    assert replace("$root/main/.git/HEAD", "ref: refs/heads/main\n")
+    assert replace("$root/main/.git/worktrees/feature/commondir", "../..\n")
+    assert replace("$root/main/.git/worktrees/feature/HEAD", "ref: refs/heads/fix/login\n")
+    assert replace("$root/worktrees/feature/.git", "gitdir: $root/main/.git/worktrees/feature\n")
+    let main = std.sys.Fs.resolve("$root/main")?
+
+    assert project_root("$main/src") == .Some(main.clone())
+    assert project_root("$root/worktrees/feature/src") == .Some(main.clone())
+    assert project_root("/").is_none()
+    assert find_repo("$main/src").branch == .Some("main")
+    let tree = find_repo("$root/worktrees/feature/src")
+    assert tree.root == .Some("$root/worktrees/feature") && tree.branch == .Some("fix/login")
+    std.sys.Fs.remove_tree(root)?
+}
+
+test "worktrees share the main checkout as project" {
+    provide { std.sys.SystemFs } { worktrees()? }
+}

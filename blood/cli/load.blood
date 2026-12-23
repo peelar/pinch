@@ -1,0 +1,141 @@
+/// `pinch load`: what an agent needs to judge whether another job fits.
+namespace pinch_cli
+
+/// Rows of other processes in the text output; JSON has them all.
+const OTHER_ROWS: u64 = 5
+
+@derive(std.Json)
+priv struct LoadJson {
+    agents_wait_for_jobs: bool
+    apps: Vec<pinch.proto.AppUsage>
+    job_runs: Vec<pinch.proto.JobRun>
+    project: Option<str>
+    running_jobs: Vec<pinch.proto.ProcessInfo>
+    stopped_by_user: Vec<pinch.proto.StoppedWorkload>
+    strain: Option<pinch.proto.Strain>
+    system: pinch.proto.SystemMetrics
+    workloads: Vec<pinch.proto.Workload>
+}
+
+pub fn load(i: pinch.home.Install, json: bool)
+    needs { std.sys.Unix, std.sys.Fs, std.sys.FsSys, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { pinch.home.Refused } {
+    let snap = snapshot(i)?
+    if snap.system.cpu_percent.is_none() {
+        // A freshly started engine needs two samples to measure CPU.
+        std.sys.Clock.sleep(std.time.millis(2500))
+        snap = snapshot(i)?
+    }
+    // The engine records jobs outside a repository under their directory.
+    let cwd: Option<str> = (try std.sys.cwd()).ok()
+    let project: Option<str> = if cwd is .Some(dir) { .Some(pinch.home.project_root(dir) ?? dir.clone()) } else { .None }
+    let running: Vec<pinch.proto.ProcessInfo> = []
+    for p in snap.processes { if p.job && p.status.is_alive() { running.push(p.clone()) } }
+    let past: Vec<pinch.proto.JobRun> = []
+    for r in snap.job_runs { if project == .Some(r.project.clone()) { past.push(r.clone()) } }
+    past.sort_by() { a, b => std.text.cmp(a.name, b.name) }
+    // Pinch's own jobs and servers are already excluded from this list.
+    let apps = snap.apps.clone()
+    apps.sort_by() { a, b => b.memory_bytes.cmp(a.memory_bytes) }
+    let workloads = snap.workloads.clone()
+    workloads.sort_by() { a, b => b.memory_bytes.cmp(a.memory_bytes) }
+    if json {
+        say(std.json.encode_pretty(LoadJson {
+            agents_wait_for_jobs: snap.settings.agents_wait_for_jobs, apps, job_runs: past, project, running_jobs: running
+            stopped_by_user: snap.stopped_workloads.clone(), strain: snap.strain, system: snap.system, workloads
+        }))
+        return
+    }
+
+    say(machine_line(snap.system))
+    if snap.strain is .Some(s) {
+        let what = match s.cause {
+            .Memory => if s.critical { "memory pressure is critical" } else { "memory pressure is high" }
+            .Cpu => "the CPU has been maxed out"
+        }
+        say("strain: $what for ${since(s.since_ms)}")
+    }
+    // What the user allows, phrased for the agent reading this.
+    say(if snap.settings.agents_wait_for_jobs {
+        "waiting: allowed. Judge from the numbers below whether your job fits; `pinch wait <id>` if not.\n"
+    } else { "waiting: off. Start your job when you need it; don't hold it back for other jobs.\n" })
+    say_running(running, snap.job_runs)
+    say_workloads(workloads)
+    say_stopped(snap.stopped_workloads)
+    say_apps(apps)
+    let name = if project is .Some(p) { pinch.paths.file_name(p) } else { "this directory" }
+    say_past(name, past)
+}
+
+priv fn say_running(running: Vec<pinch.proto.ProcessInfo>, runs: Vec<pinch.proto.JobRun>) needs { std.sys.Clock, std.sys.Stdio } {
+    say("RUNNING JOBS (ALL AGENTS)")
+    if running.is_empty() { say("  none") } else {
+        say("  ${left("ID", 11)} ${left("NAME", 14)} ${right("CPU", 5)} ${right("MEM", 7)} ${right("PEAK MEM", 9)} ${right("UP", 6)} ${right("LEFT", 7)}  WHERE")
+    }
+    for p in running {
+        let up = minus(pinch.home.now_ms(), p.started_at_ms)
+        let cpu = if p.metrics is .Some(m) { percent(m.cpu_percent) } else { "-" }
+        let mem = if p.metrics is .Some(m) { bytes(m.memory_bytes) } else { "-" }
+        let peak = if p.peak is .Some(m) { bytes(m.memory_bytes) } else { "-" }
+        let rest = "-"
+        for r in runs {
+            if p.project != .Some(r.project.clone()) || r.name != p.name { continue }
+            rest = if r.duration_ms >= up { "~${duration(r.duration_ms - up)}" } else { "overdue" }
+            break
+        }
+        let place = pinch.paths.file_name(p.project.clone() ?? (p.repo.clone() ?? ""))
+        if p.branch is .Some(b) { place.push("@$b") }
+        if p.agent is .Some(a) { place.push(" · ${a.harness.label()}") }
+        say("  ${left(p.id, 11)} ${left(p.name, 14)} ${right(cpu, 5)} ${right(mem, 7)} ${right(peak, 9)} ${right(duration(up), 6)} ${right(rest, 7)}  $place")
+    }
+    say("")
+}
+
+priv fn say_workloads(workloads: Vec<pinch.proto.Workload>) needs { std.sys.Stdio } {
+    say("HEAVIEST WORKLOADS (ANY AGENT OR TERMINAL, WITH OR WITHOUT PINCH)")
+    if workloads.is_empty() { say("  none measured yet") } else {
+        say("  ${left("WORKLOAD", 28)} ${right("CPU", 5)} ${right("MEM", 7)} ${right("PROCS", 5)}  WHERE")
+    }
+    for n in 0..std.num.min(workloads.len(), OTHER_ROWS) {
+        let w = workloads[n].clone()
+        say("  ${left(truncate(w.name, 28), 28)} ${right(percent(w.cpu_percent), 5)} ${right(bytes(w.memory_bytes), 7)} ${right("${w.process_count}", 5)}  ${workload_place(w)}")
+    }
+    say("")
+}
+
+priv fn say_stopped(stopped: Vec<pinch.proto.StoppedWorkload>) needs { std.sys.Clock, std.sys.Stdio } {
+    if stopped.is_empty() { return }
+    say("STOPPED BY THE USER (LAST 24H)")
+    for s in stopped {
+        let why = match s.strain {
+            .Some(.Memory) => " while memory was running low"
+            .Some(.Cpu) => " while the CPU was maxed out"
+            .None => ""
+        }
+        let w = s.workload.clone()
+        say("  ${since(s.stopped_at_ms)} ago: ${truncate(w.name, 40)} (${bytes(w.memory_bytes)}, ${percent(w.cpu_percent)} CPU)$why  ${workload_place(w)}")
+    }
+    say("  If one of these was yours, the user stopped it on purpose. Don't rerun it unchanged: run less of it, or ask the user.\n")
+}
+
+priv fn say_apps(apps: Vec<pinch.proto.AppUsage>) needs { std.sys.Stdio } {
+    say("APPS")
+    if apps.is_empty() { say("  none measured yet") } else {
+        say("  ${left("NAME", 26)} ${right("CPU", 5)} ${right("MEM", 7)}  PROCESSES")
+    }
+    for n in 0..std.num.min(apps.len(), OTHER_ROWS) {
+        let a = apps[n].clone()
+        let name = if a.instance is .Some(which) { "${a.name} (${which.label()})" } else { a.name.clone() }
+        say("  ${left(name, 26)} ${right(percent(a.cpu_percent), 5)} ${right(bytes(a.memory_bytes), 7)}  ${a.process_count}")
+    }
+    say("")
+}
+
+priv fn say_past(project: str, past: Vec<pinch.proto.JobRun>) needs { std.sys.Clock, std.sys.Stdio } {
+    say("LAST RUNS IN ${std.text.upper(project)}")
+    if past.is_empty() { say("  none recorded; jobs started with --job are measured while they run") } else {
+        say("  ${left("NAME", 14)} ${right("PEAK CPU", 8)} ${right("PEAK MEM", 9)} ${right("TOOK", 6)} ${right("RESULT", 7)}  FINISHED")
+    }
+    for r in past {
+        say("  ${left(r.name, 14)} ${right(percent(r.peak.cpu_percent), 8)} ${right(bytes(r.peak.memory_bytes), 9)} ${right(duration(r.duration_ms), 6)} ${right("exit ${r.exit_code}", 7)}  ${since(r.finished_at_ms)} ago")
+    }
+}

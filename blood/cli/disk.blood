@@ -1,0 +1,104 @@
+/// `pinch disk`: what coding agents left behind, and deleting the safe part of it.
+namespace pinch_cli
+
+priv fn disk_report(i: pinch.home.Install, refresh: bool) -> pinch.proto.DiskReport
+    needs { std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Clock } fails { pinch.home.Refused } {
+    let .Disk(report) = call(i, .Disk(refresh))? else { return unexpected()? }
+    report
+}
+
+priv fn total(items: Vec<pinch.proto.Leftover>) -> str {
+    let known = 0u64
+    let unknown = false
+    for l in items { if l.freeable_bytes is .Some(n) { known += n } else { unknown = true } }
+    "${bytes(known)}${if unknown { "+ (measuring)" } else { "" }}"
+}
+
+priv fn say_leftovers(items: Vec<pinch.proto.Leftover>, home: str) needs { std.sys.Stdio } {
+    for l in items {
+        let kind = match l.kind { .Worktree => "worktree", .Folder => "folder", .Container => "container" }
+        let tool = if l.tool is .Some(t) { t.label() } else { "" }
+        let size = if l.freeable_bytes is .Some(n) { bytes(n) } else { "…" }
+        let path = if !home.is_empty() && l.path.starts_with(home) { "~${l.path[home.len()..]}" } else { l.path.clone() }
+        say("  ${right(size, 6)}  ${left(tool, 11)} ${left(kind, 9)}  $path")
+        say("          ${std.text.join(l.reasons, " · ")}")
+    }
+}
+
+pub fn disk(i: pinch.home.Install, refresh: bool, all: bool, json: bool)
+    needs { std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { pinch.home.Refused } {
+    let previous = disk_report(i, false)?
+    let report = disk_report(i, refresh)?
+    if refresh {
+        if !json {
+            std.sys.Stdio.eprintln(if previous.scanning {
+                "Waiting for the scan in progress to finish measuring, then scanning again…"
+            } else { "Scanning agent folders…" })
+        }
+        // Verdicts come first; sizes keep filling in afterwards.
+        while report.scanned_at_ms == previous.scanned_at_ms {
+            std.sys.Clock.sleep(std.time.millis(500))
+            report = disk_report(i, false)?
+        }
+    }
+    if json { say(std.json.encode_pretty(report)); return }
+    let .Some(scanned) = report.scanned_at_ms else {
+        say("No scan yet. Run with --refresh to scan now.")
+        return
+    }
+    let deletable: Vec<pinch.proto.Leftover> = []
+    let kept: Vec<pinch.proto.Leftover> = []
+    for l in report.leftovers { if l.deletable { deletable.push(l.clone()) } else { kept.push(l.clone()) } }
+    say("Agent leftovers · scanned ${since(scanned)} ago\n")
+    say("SAFE TO DELETE · ${deletable.len()} · ${total(deletable)}")
+    say_leftovers(deletable, i.user_home)
+    say("\nKEPT · ${kept.len()} · ${total(kept)}${if all { "" } else { "  (list them with --all)" }}")
+    if all { say_leftovers(kept, i.user_home) } else { say_reasons(kept) }
+    for note in report.notes { say("\nnote: $note") }
+    if !deletable.is_empty() {
+        say("\nDelete one with `${i.cli} disk delete <path>`, or all of them with `${i.cli} disk delete --all`.")
+    }
+}
+
+/// How many leftovers each headline keeps, most common first.
+priv fn say_reasons(kept: Vec<pinch.proto.Leftover>) needs { std.sys.Stdio } {
+    let keys: Vec<str> = []
+    for l in kept {
+        let headline = if l.reasons.is_empty() { "" } else { l.reasons[0].clone() }
+        // "3 uncommitted changes" and "1 uncommitted change" read as one.
+        let at = 0u64
+        while at < headline.len() && (headline.byte(at) == ' ' || std.text.is_ascii_digit(headline.byte(at))) { at += 1 }
+        keys.push(headline[at..].clone())
+    }
+    keys.sort()
+    let why: Vec<(str, u64)> = []
+    for k in keys {
+        let n = why.len()
+        if n > 0 && why[n - 1].0 == k { why[n - 1].1 += 1 } else { why.push((k.clone(), 1)) }
+    }
+    why.sort_by() { a, b => b.1.cmp(a.1) }
+    for (reason, count) in why { say("  ${right("$count", 4)}  $reason") }
+}
+
+pub fn delete(i: pinch.home.Install, targets: Vec<str>, all: bool, json: bool)
+    needs { std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { pinch.home.Refused } {
+    let report = disk_report(i, false)?
+    let ids: Vec<str> = []
+    // Accept what `disk` prints: a path (also with `~`), or a container's name.
+    for target in targets {
+        let path = if target.starts_with("~") { "${i.user_home}${target[1..]}" } else { target.clone() }
+        let end = path.len()
+        while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+        let wanted = path[..end].clone()
+        let id = target.clone()
+        for l in report.leftovers { if l.id == wanted || l.path == wanted { id = l.id.clone(); break } }
+        ids.push(id)
+    }
+    if all { for l in report.leftovers { if l.deletable { ids.push(l.id.clone()) } } }
+    let .LeftoversDeleted(results) = call(i, .DeleteLeftovers(ids))? else { return unexpected()? }
+    if json { say(std.json.encode_pretty(results)); return }
+    if results.is_empty() { say("Nothing to delete.") }
+    for r in results {
+        if r.result.ok is .Some(done) { say("$done: ${r.id}") } else { say("kept: ${r.id} (${r.result.err.clone() ?? ""})") }
+    }
+}

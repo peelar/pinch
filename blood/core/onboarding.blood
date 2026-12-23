@@ -1,0 +1,31 @@
+/// The agent harnesses on this Mac, and whether the user was already offered the pinch skill.
+/// Shared by the CLI's setup and the desktop app's first launch.
+namespace pinch.onboarding
+
+pub struct Found { pub name: str, pub skill: str, pub installed: bool }
+
+/// Harnesses whose settings folder exists or whose program is on `PATH`.
+pub fn detect(home: str) -> Vec<Found> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<Found> = []
+    if home.is_empty() { return out }
+    for (name, binary) in [("Claude Code", "claude"), ("Codex", "codex")] {
+        let folder = "$home/.$binary"
+        if !is_kind(folder, true) && !on_path(binary) { continue }
+        let skill = "$folder/skills/pinch/SKILL.md"
+        let installed = pinch.home.exists(skill)
+        out.push(Found { name: name.clone(), skill, installed })
+    }
+    out
+}
+
+priv fn is_kind(path: str, dir: bool) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat(path)).ok() is .Some(st) && (if dir { st.kind is .Dir } else { st.kind is .File })
+}
+
+priv fn on_path(binary: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") { if is_kind("$dir/$binary", false) { return true } }
+    false
+}
+
+/// True until the user has installed the skill or turned it down once.
+pub fn needed(i: pinch.home.Install) -> bool needs { std.sys.Fs } { !pinch.home.exists("${i.state}/onboarded") }

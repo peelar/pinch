@@ -1,0 +1,18 @@
+namespace pinch_cli
+
+priv fn same(copy: str, path: str) -> bool needs { std.sys.Fs } { pinch.home.read(path) == .Some(copy.clone()) }
+
+test "the carried guide and skill match their sources" {
+    provide { std.sys.SystemFs } {
+        assert same(GUIDE, "../../crates/cli/src/guide.md")
+        assert same(SKILL, "../../skill/SKILL.md")
+    }
+}
+
+test "sizes, ages and long names read as in the Rust CLI" {
+    assert bytes(0) == "0M" && bytes(1_572_864) == "2M" && bytes(2_621_440) == "2M"
+    assert bytes(1_073_741_823) == "1024M" && bytes(1_610_612_736) == "1.5G"
+    assert duration(59_999) == "59s" && duration(60_000) == "1m" && duration(3_660_000) == "1h1m" && duration(86_400_000) == "1d"
+    assert truncate("ééééé", 5) == "ééééé" && truncate("éééééé", 5) == "éééé…"
+    assert left("é", 3) == "é  " && right("é", 3) == "  é" && right("long", 3) == "long"
+}

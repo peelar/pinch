@@ -1,0 +1,172 @@
+/// Whole-computer usage: every process grouped into the app it belongs to. Lets Pinch answer
+/// "what is slowing my computer down?" beyond the dev servers it manages.
+namespace pinchd.apps
+
+/// How many of the heaviest apps to keep, by CPU and by memory each.
+const LIMIT: u64 = 12
+
+/// Flags that browser automation passes and people normally don't.
+const AUTOMATION_FLAGS: [str; 4] = ["--remote-debugging-port", "--remote-debugging-pipe", "--enable-automation", "--headless"]
+
+pub fn is_automated(command: Vec<str>) -> bool {
+    for arg in command {
+        for flag in AUTOMATION_FLAGS {
+            if arg.starts_with(flag) && (arg.len() == flag.len() || arg.byte(flag.len()) == '=') { return true }
+        }
+    }
+    false
+}
+
+/// The outermost `.app` bundle an absolute path lies in.
+pub fn app_bundle_path(path: str) -> Option<str> {
+    if !path.starts_with("/") { return .None }
+    let from: u64 = 0
+    while from < path.len() {
+        let at = path.find_from(".app", from) ?? path.len()
+        if at >= path.len() { return .None }
+        let end = at + 4
+        // `/.app` is a hidden file, not a bundle.
+        if (end == path.len() || path.byte(end) == '/') && path.byte(at - 1) != '/' { return .Some(path[..end].clone()) }
+        from = end
+    }
+    .None
+}
+
+/// The app a program path belongs to. Xcode's developer tools, which include `/usr/bin/python3`,
+/// belong to no app: a server they run is not Xcode's.
+pub fn program_app(path: str) -> Option<str> {
+    if path.contains(".app/Contents/Developer/") { return .None }
+    app_bundle_path(path)
+}
+
+/// A bundle directly in `/Applications` or `~/Applications`.
+pub fn is_installed_app(path: str, home: str) -> bool {
+    if !path.ends_with(".app") { return false }
+    let .Some(parent) = pinch.paths.parent(path) else { return false }
+    parent == "/Applications" || (!home.is_empty() && parent == "$home/Applications")
+}
+
+/// The installed app that runs a discovered server itself: the server's executable or its direct
+/// parent's is inside the app. A process inside a repository is someone's project.
+pub fn owning_app(executable: Option<str>, parent: Option<str>, in_repo: bool, home: str) -> Option<str> {
+    if in_repo { return .None }
+    for path in [executable.clone(), parent.clone()] {
+        let .Some(p) = path else { continue }
+        if program_app(p) is .Some(bundle) && is_installed_app(bundle, home) { return .Some(bundle.clone()) }
+    }
+    .None
+}
+
+/// The main executable lives directly in the outer bundle's Contents/MacOS; helpers are nested.
+priv fn is_main(p: pinchd.Proc, bundle: str) -> bool {
+    p.exe is .Some(exe) && (pinch.paths.parent(exe) ?? "") == "$bundle/Contents/MacOS"
+}
+
+priv fn parent_of(procs: Map<u32, pinchd.Proc>, skip: Set<u32>, p: pinchd.Proc) -> Option<u32> {
+    let .Some(up) = p.parent else { return .None }
+    if up == p.pid || skip.contains(up) || !procs.contains(up) { return .None }
+    .Some(up)
+}
+
+/// The nearest automated main process of the same bundle, walking up from the process itself.
+priv fn automated_root(procs: Map<u32, pinchd.Proc>, skip: Set<u32>, pid: u32, bundle: str) -> Option<u32> {
+    let current = pid
+    for _ in 0..64 {
+        let p = pinchd.at(procs, current)
+        if p.automated && is_main(p, bundle) { return .Some(current) }
+        let .Some(up) = parent_of(procs, skip, p) else { return .None }
+        current = up
+    }
+    .None
+}
+
+/// What started an automated instance: the nearest ancestor app, or else the nearest ancestor's
+/// process name (an agent CLI usually runs as `node`).
+priv fn launcher(procs: Map<u32, pinchd.Proc>, skip: Set<u32>, pid: u32, bundle: str) -> Option<str> {
+    let nearest: Option<str> = .None
+    let current = pid
+    for _ in 0..64 {
+        // An ancestor missing from the sample leaves the starter unknown, as in the Rust engine.
+        let .Some(up) = parent_of(procs, skip, pinchd.at(procs, current)) else { return .None }
+        current = up
+        if current <= 1 { break }
+        let p = pinchd.at(procs, current)
+        match app_bundle_path(p.exe.clone() ?? "") {
+            .Some(app) => if app != bundle { return .Some(pinch.paths.app_name(app)) }
+            .None => if nearest.is_none() { nearest = .Some(p.name.clone()) }
+        }
+    }
+    nearest
+}
+
+priv struct Tally { usage: pinch.proto.AppUsage, root: Option<u32> }
+
+/// Group processes by outermost app bundle, or by name when they have none, and keep the heaviest
+/// groups by CPU and by memory. An app whose main process runs under automation (an agent's
+/// browser) is split into one group per automated instance plus the user's own. `skip` holds
+/// processes the list already shows as servers or workloads.
+pub fn top_apps(procs: Map<u32, pinchd.Proc>, skip: Set<u32>, own_bundle: Option<str>, home: str) -> Vec<pinch.proto.AppUsage> {
+    let groups: Map<str, Tally> = Map.new()
+    let automated: Set<str> = Set.new()
+    for p in procs.values_view() {
+        if skip.contains(p.pid) { continue }
+        let bundle = app_bundle_path(p.exe.clone() ?? "")
+        let root: Option<u32> = if bundle is .Some(b) { automated_root(procs, skip, p.pid, b) } else { .None }
+        if root.is_some() && bundle is .Some(b) { let _ = automated.insert(b.clone()) }
+        let owner = bundle.clone() ?? p.name.clone()
+        let key = if root is .Some(r) { "$r $owner" } else { "- $owner" }
+        if !groups.contains(key) {
+            let name = if bundle is .Some(b) { pinch.paths.app_name(b) } else { p.name.clone() }
+            groups.insert(key.clone(), Tally {
+                usage: pinch.proto.AppUsage {
+                    name, app_bundle: bundle.clone(), close: .None, instance: .None
+                    process_count: 0, cpu_percent: 0.0, memory_bytes: 0
+                }
+                root
+            })
+        }
+        // Work out what may close it before borrowing the group for the update.
+        let close: Option<pinch.proto.Close> = .None
+        let instance: Option<pinch.proto.Instance> = .None
+        if bundle is .Some(b) && !(own_bundle is .Some(own) && own == b) {
+            if root is .Some(r) {
+                if r == p.pid {
+                    close = .Some(.Terminate { pid: p.pid, started_at_s: p.started_at_s })
+                    instance = .Some(.Automated(launcher(procs, skip, p.pid, b)))
+                }
+            } else if is_main(p, b) && is_installed_app(b, home) {
+                close = .Some(.Quit(p.pid))
+            }
+        }
+        let _ = groups.modify(key) { mut t =>
+            t.usage.process_count += 1
+            t.usage.cpu_percent += p.cpu_percent
+            t.usage.memory_bytes += p.memory_bytes
+            if instance.is_some() { t.usage.instance = instance.clone() }
+            if close is .Some(.Quit(pid)) && t.usage.close is .Some(.Quit(before)) {
+                t.usage.close = .Some(.Quit(std.num.min(pid, before)))
+            } else if close.is_some() {
+                t.usage.close = close
+            }
+        }
+    }
+    let all: Vec<pinch.proto.AppUsage> = []
+    for t in groups.values_view() {
+        let usage = t.usage.clone()
+        if t.root.is_none() && usage.app_bundle is .Some(b) && automated.contains(b) { usage.instance = .Some(.Yours) }
+        all.push(usage)
+    }
+    all.sort_by() { a, b => b.memory_bytes.cmp(a.memory_bytes) }
+    let kept: Vec<pinch.proto.AppUsage> = []
+    for i in 0..std.num.min(all.len(), LIMIT) { kept.push(all[i].clone()) }
+    // The rest qualify only by CPU, ranked against everything.
+    let by_cpu: Vec<(f32, u64)> = []
+    for i in 0..all.len() { by_cpu.push((all[i].cpu_percent, i)) }
+    by_cpu.sort_by() { a, b => pinchd.cmp_f32(b.0, a.0) }
+    for i in 0..std.num.min(by_cpu.len(), LIMIT) {
+        let (cpu, at) = by_cpu[i]
+        if cpu > 0.0 && at >= LIMIT { kept.push(all[at].clone()) }
+    }
+    kept.sort_by() { a, b => pinchd.cmp_f32(b.cpu_percent, a.cpu_percent) }
+    kept
+}

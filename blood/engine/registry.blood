@@ -1,0 +1,558 @@
+/// The registry: processes started through Pinch, the decisions the staleness rule raises about
+/// them, and what the last sample saw. Every function here runs under the registry lock, so none
+/// waits for a process to die; callers do that after letting go.
+///
+/// Children run in their own session with output going straight to a log file. That is what lets
+/// them outlive the engine: a new engine adopts them again from `state.json`, checking pid and
+/// start time so a recycled pid is never mistaken for one.
+namespace pinchd.registry
+
+@derive(std.Json)
+pub struct Entry {
+    pub info: pinch.proto.ProcessInfo
+    /// The kernel's start time of the root pid, in seconds: the guard against pid reuse.
+    pub start_time_s: u64
+    pub kept: bool
+    pub last_activity_ms: u64 = 0
+    pub pending_decision: Option<pinch.proto.Decision> = .None
+}
+
+pub struct Listed { pub workload: pinch.proto.Workload, pub groups: Vec<pinchd.workloads.Group> }
+
+@derive(std.Json)
+priv struct Recognized { processes: Vec<str> = [] }
+
+pub struct Registry {
+    pub install: pinch.home.Install
+    /// The engine's own environment, for callers that send none.
+    pub own_env: Vec<(str, str)>
+    pub entries: Vec<Entry> = []
+    /// Environments by process id. They hold secrets, so they are never written to disk.
+    pub envs: Map<str, Map<str, str>>
+    /// Started by this engine and not collected yet: process id and pid.
+    pub children: Vec<(str, u32)> = []
+    pub decisions: Vec<pinch.proto.Decision> = []
+    pub unmanaged: Vec<pinch.proto.ProcessInfo> = []
+    pub recognized: Vec<str> = []
+    pub system: pinch.proto.SystemMetrics = pinch.proto.SystemMetrics {}
+    pub apps: Vec<pinch.proto.AppUsage> = []
+    pub job_runs: Vec<pinch.proto.JobRun> = []
+    pub settings: pinch.proto.Settings = pinch.proto.Settings {}
+    /// The heaviest workloads of the last sample, with their process groups.
+    pub workloads: Vec<Listed> = []
+    pub strain: Option<pinch.proto.Strain> = .None
+    pub stopped: Vec<pinch.proto.StoppedWorkload> = []
+    /// What the desktop shell reports; the defaults stand for an engine without one.
+    pub desktop: bool = false
+    pub notifications: pinch.proto.NotificationStatus = pinch.proto.NotificationStatus.Unavailable
+    pub updates: pinch.proto.UpdateStatus = pinch.proto.UpdateStatus {}
+    pub update_ask: Option<UpdateAsk> = .None
+    pub counter: u64 = 0
+    pub activity_saved_ms: u64 = 0
+}
+
+/// What a client wants from the updater, until the main thread gets to it.
+@derive(Copy, Eq)
+pub enum UpdateAsk { Check, Automatic(bool) }
+
+const MAX_STOPPED: u64 = 20
+const MAX_JOB_RUNS: u64 = 200
+pub const DAY_MS: u64 = 86_400_000
+
+pub fn refuse<T>(message: str) -> T fails { pinch.home.Refused } { fail pinch.home.Refused { message: message.clone() } }
+
+// ---- state files -----------------------------------------------------------
+
+priv fn load<T: std.Json>(path: str) -> Option<T> needs { std.sys.Fs } {
+    let .Some(text) = pinch.home.read(path) else { return .None }
+    (try std.json.decode<T>(text)).ok()
+}
+
+/// Read what an earlier engine left behind and keep only what is still true.
+pub fn open(install: pinch.home.Install) -> Registry needs { std.sys.Fs, std.sys.Clock, std.sys.Env, pinchd.mac.Kernel } {
+    let now = pinch.home.now_ms()
+    let dir = install.state.clone()
+    let entries = load<Vec<Entry>>("$dir/state.json") ?? []
+    let decisions: Vec<pinch.proto.Decision> = []
+    for e in mut entries {
+        if e.info.status.is_alive() && !still_running(e) { e.info.status = .Exited(.None) }
+        match e.pending_decision.clone() {
+            .None => e.last_activity_ms = now
+            .Some(d) => {
+                if e.info.origin == .Managed && e.info.status.is_alive() && !e.kept && d.process == e.info.id { decisions.push(d) }
+                e.pending_decision = .None
+            }
+        }
+    }
+    let rules = load<Recognized>("$dir/recognized.json")
+    let r = Registry {
+        install: install.clone(), own_env: std.sys.Env.vars(), entries, envs: Map.new(), decisions, activity_saved_ms: now
+        recognized: if rules is .Some(x) { x.processes.clone() } else { [] }
+        job_runs: load<Vec<pinch.proto.JobRun>>("$dir/job-runs.json") ?? []
+        settings: load<pinch.proto.Settings>("$dir/settings.json") ?? pinch.proto.Settings {}
+        stopped: load<Vec<pinch.proto.StoppedWorkload>>("$dir/stopped-workloads.json") ?? []
+    }
+    save(r)
+    r
+}
+
+pub fn save(r: Registry) needs { std.sys.Fs } {
+    let entries = r.entries.clone()
+    for e in mut entries {
+        for d in r.decisions {
+            if d.process == e.info.id { e.pending_decision = .Some(d.clone()) }
+        }
+    }
+    let _ = pinch.home.replace("${r.install.state}/state.json", std.json.encode_pretty(entries))
+}
+
+priv fn still_running(e: Entry) -> bool needs { pinchd.mac.Kernel } {
+    let .Some(pid) = e.info.pid else { return false }
+    let .Some(now) = pinchd.mac.record(pid) else { return false }
+    e.start_time_s == 0 || now.started_at_s == e.start_time_s
+}
+
+// ---- lookup ----------------------------------------------------------------
+
+priv fn matches(p: pinch.proto.ProcessInfo, target: str) -> bool {
+    if p.name == target || p.id == target { return true }
+    let .Some(port) = (try std.text.parse_u64(target)).ok() else { return false }
+    for open in p.ports { if open.to_u64() == port { return true } }
+    false
+}
+
+/// The newest matching process, preferring a live one so a dead entry never shadows it.
+pub fn find(r: Registry, target: str) -> Option<u64> {
+    let dead: Option<u64> = .None
+    let i = r.entries.len()
+    while i > 0 {
+        i -= 1
+        if !matches(r.entries[i].info, target) { continue }
+        if r.entries[i].info.status.is_alive() { return .Some(i) }
+        if dead.is_none() { dead = .Some(i) }
+    }
+    dead
+}
+
+priv fn find_id(r: Registry, id: str) -> Option<u64> {
+    for i in 0..r.entries.len() { if r.entries[i].info.id == id { return .Some(i) } }
+    .None
+}
+
+priv fn discovered(r: Registry, id: str) -> pinch.proto.ProcessInfo fails { pinch.home.Refused } {
+    for p in r.unmanaged { if p.id == id { return p.clone() } }
+    refuse("discovered process is no longer available; review it again")?
+}
+
+pub fn drop_decisions(mut r: Registry, process: str) {
+    let kept: Vec<pinch.proto.Decision> = []
+    for d in r.decisions { if d.process != process { kept.push(d.clone()) } }
+    r.decisions = kept
+}
+
+/// Mark an entry as gone; the exit code is unknown unless the engine saw it exit.
+pub fn mark_gone(mut e: Entry, code: Option<i32>) {
+    e.info.status = .Exited(code)
+    e.info.metrics = .None
+    e.info.ports = []
+}
+
+priv fn repo_key(cwd: str) -> str needs { std.sys.Fs } { pinch.home.find_repo(cwd).root ?? cwd.clone() }
+
+// ---- starting --------------------------------------------------------------
+
+/// Start unless an equivalent process already runs in this repository. It all happens under one
+/// lock, so concurrent callers get one process.
+pub fn ensure(mut r: Registry, spawn: pinch.proto.Spawn) -> (pinch.proto.ProcessInfo, bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, pinchd.mac.Kernel } fails { pinch.home.Refused } {
+    let key = repo_key(spawn.cwd)
+    for i in 0..r.entries.len() {
+        let info = r.entries[i].info.clone()
+        if !info.status.is_alive() || (info.repo.clone() ?? info.cwd.clone()) != key { continue }
+        if info.name != spawn.name && info.command != spawn.command { continue }
+        if info.command != spawn.command {
+            refuse<()>("'${info.name}' is already running in this repo with a different command (${std.text.join(info.command, " ")}); use `${r.install.cli} restart ${info.name}` or pick another name")?
+        }
+        r.entries[i].last_activity_ms = pinch.home.now_ms()
+        r.entries[i].info.status = .Running
+        drop_decisions(mut r, info.id)
+        save(r)
+        return (r.entries[i].info.clone(), true)
+    }
+    (start(mut r, spawn)?, false)
+}
+
+pub fn run(mut r: Registry, spawn: pinch.proto.Spawn) -> pinch.proto.ProcessInfo
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, pinchd.mac.Kernel } fails { pinch.home.Refused } {
+    for e in r.entries {
+        if e.info.status.is_alive() && e.info.name == spawn.name { refuse<()>("'${spawn.name}' is already running; use `ensure` or `restart`")? }
+    }
+    start(mut r, spawn)?
+}
+
+/// Letters, digits, `-` and `_` stay; anything else becomes `_`.
+priv fn sanitize(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        // The later bytes of a character add nothing, so each character gives one letter.
+        if b >= 0x80 && b < 0xc0 { continue }
+        if std.text.is_ascii_alnum(b) || b == '-' { out.push_byte(b) } else { out.push("_") }
+    }
+    out
+}
+
+/// The file a program name means to the caller: looked up on the caller's PATH, from its folder.
+priv fn resolve_program(program: str, cwd: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    if program.contains("/") {
+        let full = if program.starts_with("/") { program.clone() } else { "$cwd/$program" }
+        return if pinch.home.exists(full) { .Some(full) } else { .None }
+    }
+    for dir in std.text.split(path, ":") {
+        let base = if dir.is_empty() { cwd.clone() } else if dir.starts_with("/") { dir.clone() } else { "$cwd/$dir" }
+        let full = "$base/$program"
+        if (try std.sys.Fs.stat(full)).ok() is .Some(st) && st.kind is .File && st.mode & 0o111 != 0 { return .Some(full) }
+    }
+    .None
+}
+
+pub fn start(mut r: Registry, spawn: pinch.proto.Spawn) -> pinch.proto.ProcessInfo
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, pinchd.mac.Kernel } fails { pinch.home.Refused } {
+    if spawn.command.is_empty() { refuse<()>("empty command")? }
+    let line = std.text.join(spawn.command, " ")
+    let key = repo_key(spawn.cwd)
+    let kept: Vec<Entry> = []
+    for e in r.entries {
+        let replaced = !e.info.status.is_alive() && e.info.name == spawn.name && (e.info.repo.clone() ?? e.info.cwd.clone()) == key
+        if !replaced {
+            kept.push(e.clone())
+        } else {
+            if e.info.log_path is .Some(log) { let _ = try std.sys.Fs.remove(log) }
+            let _ = r.envs.remove(e.info.id)
+        }
+    }
+    r.entries = kept
+    r.counter += 1
+    let now = pinch.home.now_ms()
+    let id = "${hex(now & 0xffff_ffff)}${hex(r.counter)}"
+    let log_path = "${r.install.logs()}/${sanitize(spawn.name)}-$id.log"
+
+    let given: Vec<(str, str)> = []
+    if spawn.env.is_empty() { given = r.own_env.clone() } else {
+        for k in spawn.env.keys() { given.push((k.clone(), pinchd.at(spawn.env, k).to_owned())) }
+    }
+    let env: Vec<str> = []
+    let path = "/usr/bin:/bin"
+    for (k, v) in given {
+        if k == "PATH" { path = v.clone() }
+        if k != "PINCH_PROCESS" { env.push("$k=$v") }
+    }
+    env.push("PINCH_PROCESS=${spawn.name}")
+
+    let missing = "failed to start `$line`: No such file or directory (os error 2)"
+    if !pinch.home.exists(spawn.cwd) { refuse<()>(missing)? }
+    let .Some(program) = resolve_program(spawn.command[0], spawn.cwd, path) else { return refuse(missing)? }
+    let pid = launch(program, spawn, env, log_path, line)?
+
+    let live = pinchd.mac.process(pid)
+    let repo = pinch.home.find_repo(spawn.cwd)
+    let info = pinch.proto.ProcessInfo {
+        agent: .Some(spawn.agent.clone()), id: id.clone(), name: spawn.name.clone()
+        kind: pinch.proto.ProcessKind.from_exe(spawn.command[0]), origin: .Managed, status: .Running
+        command: spawn.command.clone(), cwd: spawn.cwd.clone()
+        executable: if live is .Some(p) { p.exe.clone() } else { .None }
+        repo: repo.root.clone(), project: pinch.home.project_root(spawn.cwd), branch: repo.branch.clone()
+        owner: spawn.owner.clone(), pid: .Some(pid), ports: [], started_at_ms: pinch.home.now_ms()
+        last_output_ms: .None, log_path: .Some(log_path), metrics: .None, job: spawn.job
+    }
+    r.entries.push(Entry {
+        info: info.clone(), kept: false, last_activity_ms: pinch.home.now_ms()
+        start_time_s: if live is .Some(p) { p.started_at_s } else { 0 }
+    })
+    r.children.push((id.clone(), pid))
+    r.envs.insert(id, spawn.env.clone())
+    save(r)
+    info
+}
+
+pub fn hex(x: u64) -> str { std.text.fmt_hex_u64(x, 1) }
+
+/// Start the program as a session and group leader, so one signal reaches everything it spawns
+/// and it survives the engine. The engine collects its exit code itself (see `reap`).
+priv fn launch(program: str, spawn: pinch.proto.Spawn, env: Vec<str>, log: str, line: str) -> u32
+    needs { std.sys.Process } fails { pinch.home.Refused } {
+    let cmd = std.sys.command(program)
+    for i in 1..spawn.command.len() { std.sys.arg(mut cmd, spawn.command[i]) }
+    cmd.cwd = spawn.cwd.clone()
+    cmd.env = .Some(env.clone())
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: log.clone(), append: true }, stderr: .MergeStdout
+        own_group: true, reset_sigpipe: true, detached: true
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        match std.sys.IoChild.detach(move child) {
+            .Ok(pid) => pid
+            std.Result.Err { error: std.sys.IoDetachError { child: left, error: _ } } => {
+                std.sys.IoChild.abort(move left)
+                refuse("failed to start `$line`")?
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => refuse("failed to start `$line`: ${pinch.home.io_text(std.sys.IoError { kind, path })}")?
+        _ => ?
+    }
+}
+
+// ---- endings ---------------------------------------------------------------
+
+/// Collect children that have exited and record how they ended. Children of an earlier engine
+/// cannot be collected; the sampler notices when those are gone.
+pub fn reap(mut r: Registry) needs { std.sys.Fs, std.sys.Clock, pinchd.mac.Kernel } {
+    let waiting: Vec<(str, u32)> = []
+    for (id, pid) in r.children.clone() {
+        let code: Option<i32> = .None
+        match pinchd.mac.reap(pid) {
+            .NotYet => { waiting.push((id.clone(), pid)); continue }
+            .Code(c) => code = .Some(c)
+            .Signalled => {}
+        }
+        if find_id(r, id) is .Some(i) && r.entries[i].info.status.is_alive() {
+            let now = pinch.home.now_ms()
+            mark_gone(mut r.entries[i], code)
+            r.entries[i].info.ended_at_ms = .Some(now)
+            if completed_run(r.entries[i].info, code, now) is .Some(done) {
+                record_job_run(mut r.job_runs, done)
+                let _ = pinch.home.replace("${r.install.state}/job-runs.json", std.json.encode_pretty(r.job_runs))
+            }
+        }
+        drop_decisions(mut r, id)
+    }
+    if waiting.len() == r.children.len() { return }
+    r.children = waiting
+    save(r)
+}
+
+/// A job that exited on its own, with at least one usage sample.
+pub fn completed_run(info: pinch.proto.ProcessInfo, code: Option<i32>, now: u64) -> Option<pinch.proto.JobRun> {
+    if !info.job { return .None }
+    let .Some(peak) = info.peak else { return .None }
+    let .Some(exit_code) = code else { return .None }
+    .Some(pinch.proto.JobRun {
+        project: info.project.clone() ?? info.cwd.clone(), name: info.name.clone(), command: info.command.clone()
+        peak, duration_ms: pinchd.minus(now, info.started_at_ms), exit_code, finished_at_ms: now
+    })
+}
+
+/// Keep one run per project and job: the latest that exited 0, or the latest failure while none
+/// has. A failure can stop early, so it would understate what the next run costs.
+pub fn record_job_run(mut runs: Vec<pinch.proto.JobRun>, run: pinch.proto.JobRun) {
+    let kept: Vec<pinch.proto.JobRun> = []
+    for old in runs {
+        let same = old.project == run.project && old.name == run.name
+        if same && old.exit_code == 0 && run.exit_code != 0 { return }
+        if !same { kept.push(old.clone()) }
+    }
+    kept.push(run.clone())
+    let from = pinchd.minus(kept.len(), MAX_JOB_RUNS)
+    runs = kept[from..].to_vec()
+}
+
+/// Stop by name, id or port. Returns the process and, when it was alive, the group to wait for.
+pub fn stop(mut r: Registry, target: str) -> (pinch.proto.ProcessInfo, Option<u32>)
+    needs { std.sys.Fs, pinchd.mac.Kernel } fails { pinch.home.Refused } {
+    let .Some(i) = find(r, target) else {
+        for p in r.unmanaged {
+            if matches(p, target) { refuse<()>("'${p.name}' was discovered, not registered through Pinch; discovered processes are read-only")? }
+        }
+        return refuse("no process matching '$target'")?
+    }
+    let group: Option<u32> = .None
+    if r.entries[i].info.status.is_alive() && r.entries[i].info.pid is .Some(pid) {
+        let _ = pinchd.mac.signal_group(pid, pinchd.mac.SIGTERM)
+        mark_gone(mut r.entries[i], .None)
+        group = .Some(pid)
+    }
+    let info = r.entries[i].info.clone()
+    drop_decisions(mut r, info.id)
+    save(r)
+    (info, group)
+}
+
+pub fn stop_discovered(r: Registry, confirmed: pinch.proto.ProcessInfo) -> pinch.proto.ProcessInfo
+    needs { std.sys.Process, pinchd.mac.Kernel } fails { pinch.home.Refused } {
+    let info = discovered(r, confirmed.id)?
+    let .Some(pid) = info.pid else { return refuse("process has no PID")? }
+    if pid <= 1 || pid == std.sys.Process.pid() || confirmed.origin != .Unmanaged { refuse<()>("refusing to terminate a protected process")? }
+    let .Some(p) = pinchd.mac.process(pid) else { return refuse("process has already exited")? }
+    let same = info.id == "pid:$pid:${p.started_at_s}" && confirmed.pid == .Some(pid) && confirmed.command == p.command
+        && confirmed.executable == p.exe && confirmed.cwd == (p.cwd.clone() ?? "") && confirmed.started_at_ms == p.started_at_s * 1000
+    if !same { refuse<()>("process identity changed; review it again before stopping")? }
+    // Discovered listeners can share a session with unrelated applications, so only this pid.
+    if !pinchd.mac.signal(pid, pinchd.mac.SIGTERM) { refuse<()>("Operation not permitted (os error 1)")? }
+    info
+}
+
+/// SIGTERM a process of the usage list that the latest sample offered to close.
+pub fn terminate_app(r: Registry, pid: u32, started_at_s: u64) needs { pinchd.mac.Kernel } fails { pinch.home.Refused } {
+    let offered = false
+    for a in r.apps { if a.close == .Some(.Terminate { pid, started_at_s }) { offered = true } }
+    if !offered { refuse<()>("that process is no longer listed; refresh and try again")? }
+    let .Some(p) = pinchd.mac.record(pid) else { return refuse("it has already exited")? }
+    if p.started_at_s != started_at_s { refuse<()>("process identity changed; refresh and try again")? }
+    if !pinchd.mac.signal(pid, pinchd.mac.SIGTERM) { refuse<()>("Operation not permitted (os error 1)")? }
+}
+
+/// Stop a listed workload, whoever started it. Returns the groups to wait for. Each must still be
+/// the one that was measured: a group id is reused only once the group is empty, so it is the same
+/// group while any process measured in it remains.
+pub fn stop_workload(mut r: Registry, id: str) -> Vec<u32> needs { std.sys.Fs, std.sys.Clock, pinchd.mac.Kernel } fails { pinch.home.Refused } {
+    let at: Option<u64> = .None
+    for i in 0..r.workloads.len() { if r.workloads[i].workload.id == id { at = .Some(i) } }
+    let .Some(i) = at else { return refuse("that workload is no longer listed; refresh and try again")? }
+    let listed = r.workloads[i].clone()
+    let current: Vec<u32> = []
+    for g in listed.groups {
+        if g.pgid <= 1 || g.pgid == pinchd.mac.own_group() { refuse<()>("refusing to stop Pinch or the system")? }
+        let same = false
+        for m in pinchd.mac.group_members(g.pgid) { if g.members.contains(m) { same = true } }
+        if same { current.push(g.pgid) }
+    }
+    if current.is_empty() || current[0] != listed.groups[0].pgid {
+        refuse<()>("${listed.workload.name} has already exited or changed; refresh and try again")?
+    }
+    if listed.workload.process is .Some(process) && find_id(r, process) is .Some(e) {
+        mark_gone(mut r.entries[e], .None)
+        drop_decisions(mut r, process)
+        save(r)
+    }
+    for pgid in current { let _ = pinchd.mac.signal_group(pgid, pinchd.mac.SIGTERM) }
+    let stopped: Vec<pinch.proto.StoppedWorkload> = [pinch.proto.StoppedWorkload {
+        workload: listed.workload.clone(), stopped_at_ms: pinch.home.now_ms()
+        strain: if r.strain is .Some(s) { .Some(s.cause) } else { .None }
+    }]
+    for old in r.stopped { if stopped.len() < MAX_STOPPED { stopped.push(old.clone()) } }
+    r.stopped = stopped
+    let _ = pinch.home.replace("${r.install.state}/stopped-workloads.json", std.json.encode_pretty(r.stopped))
+    let kept: Vec<Listed> = []
+    for w in r.workloads { if w.workload.id != id { kept.push(w.clone()) } }
+    r.workloads = kept
+    current
+}
+
+pub fn clear(mut r: Registry, target: str) needs { std.sys.Fs } fails { pinch.home.Refused } {
+    let .Some(i) = find(r, target) else { return refuse("no managed process matching '$target'")? }
+    let info = r.entries[i].info.clone()
+    if info.status.is_alive() { refuse<()>("stop '${info.name}' before clearing it")? }
+    let _ = try r.entries.remove(i)
+    let _ = r.envs.remove(info.id)
+    drop_decisions(mut r, info.id)
+    save(r)
+}
+
+/// What it takes to start a process again, and its group while it is alive.
+pub fn restart_plan(r: Registry, target: str) -> (pinch.proto.Spawn, Option<u32>) fails { pinch.home.Refused } {
+    let .Some(i) = find(r, target) else { return refuse("no managed process matching '$target'")? }
+    let info = r.entries[i].info.clone()
+    let .Some(agent) = info.agent else {
+        return refuse("this legacy process has no harness; stop it and use run/ensure with --harness")?
+    }
+    let spawn = pinch.proto.Spawn {
+        agent: agent.clone(), name: info.name.clone(), command: info.command.clone(), cwd: info.cwd.clone()
+        owner: info.owner.clone(), job: info.job, env: r.envs.get_cloned(info.id) ?? Map.new()
+    }
+    (spawn, if info.status.is_alive() { info.pid } else { .None })
+}
+
+pub fn start_again(mut r: Registry, spawn: pinch.proto.Spawn) -> pinch.proto.ProcessInfo
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, pinchd.mac.Kernel } fails { pinch.home.Refused } {
+    if find(r, spawn.name) is .Some(i) { r.entries[i].info.status = .Exited(.None) }
+    start(mut r, spawn)?
+}
+
+pub fn log_path(r: Registry, target: str) -> str fails { pinch.home.Refused } {
+    let .Some(i) = find(r, target) else {
+        return refuse("no managed process matching '$target' (unmanaged processes have no logs)")?
+    }
+    let .Some(path) = r.entries[i].info.log_path else { return refuse("no log file")? }
+    path.clone()
+}
+
+/// Settle a decision. Returns the group to wait for when the answer was to stop it.
+pub fn answer(mut r: Registry, id: str, reply: pinch.proto.DecisionAnswer) -> Option<u32>
+    needs { std.sys.Fs, pinchd.mac.Kernel } fails { pinch.home.Refused } {
+    let process: Option<str> = .None
+    for d in r.decisions { if d.id == id { process = .Some(d.process.clone()) } }
+    let .Some(of) = process else { return refuse("decision $id is no longer pending")? }
+    let group: Option<u32> = .None
+    if find_id(r, of) is .Some(i) {
+        if reply == .Keep {
+            r.entries[i].kept = true
+            r.entries[i].info.status = .Running
+        } else {
+            let .Some(pid) = r.entries[i].info.pid else { return refuse("process has no PID")? }
+            if r.entries[i].info.origin != .Managed || !still_running(r.entries[i]) {
+                drop_decisions(mut r, of)
+                save(r)
+                refuse<()>("process identity changed; the stale suggestion was dismissed")?
+            }
+            let _ = pinchd.mac.signal_group(pid, pinchd.mac.SIGTERM)
+            mark_gone(mut r.entries[i], .None)
+            group = .Some(pid)
+        }
+    }
+    let kept: Vec<pinch.proto.Decision> = []
+    for d in r.decisions { if d.id != id { kept.push(d.clone()) } }
+    r.decisions = kept
+    save(r)
+    group
+}
+
+pub fn ask_updater(mut r: Registry, ask: UpdateAsk) fails { pinch.home.Refused } {
+    let u = r.updates.clone()
+    if !r.desktop || (ask != .Check && !u.enabled) { refuse<()>("Updates are unavailable in this build")? }
+    if ask == .Check && !u.can_check && u.available_version.is_none() { refuse<()>("Updates are unavailable or a check is already in progress")? }
+    if r.update_ask.is_some() { refuse<()>("An updater action is already pending")? }
+    r.update_ask = .Some(ask)
+}
+
+// ---- preferences -----------------------------------------------------------
+
+pub fn set_settings(mut r: Registry, settings: pinch.proto.Settings) needs { std.sys.Fs } fails { pinch.home.Refused } {
+    let path = "${r.install.state}/settings.json"
+    if !pinch.home.replace(path, std.json.encode_pretty(settings)) { refuse<()>("could not save settings to $path")? }
+    r.settings = settings
+}
+
+/// Mark or unmark one discovered process as expected, until it exits.
+pub fn recognize(mut r: Registry, id: str, expected: bool) needs { std.sys.Fs } fails { pinch.home.Refused } {
+    let info = discovered(r, id)?
+    let processes: Vec<str> = []
+    for p in r.recognized { if p != info.id { processes.push(p.clone()) } }
+    if expected { processes.push(info.id.clone()) }
+    let path = "${r.install.state}/recognized.json"
+    if !pinch.home.replace(path, std.json.encode_pretty(Recognized { processes: processes.clone() })) {
+        refuse<()>("could not save recognition rules to $path")?
+    }
+    r.recognized = processes
+}
+
+pub fn snapshot(r: Registry, disk: pinch.proto.DiskSummary) -> pinch.proto.SnapshotBody needs { std.sys.Clock } {
+    let processes: Vec<pinch.proto.ProcessInfo> = []
+    for e in r.entries { processes.push(e.info.clone()) }
+    for p in r.unmanaged {
+        let shown = p.clone()
+        shown.recognized = p.app.is_some() || r.recognized.contains(p.id)
+        processes.push(shown)
+    }
+    let day_ago = pinchd.minus(pinch.home.now_ms(), DAY_MS)
+    let stopped: Vec<pinch.proto.StoppedWorkload> = []
+    for s in r.stopped { if s.stopped_at_ms >= day_ago { stopped.push(s.clone()) } }
+    let workloads: Vec<pinch.proto.Workload> = []
+    for w in r.workloads { workloads.push(w.workload.clone()) }
+    pinch.proto.SnapshotBody {
+        processes, decisions: r.decisions.clone(), system: r.system, apps: r.apps.clone(), job_runs: r.job_runs.clone()
+        settings: r.settings, workloads, strain: r.strain, stopped_workloads: stopped, disk
+        notifications: r.notifications, updates: r.updates.clone()
+    }
+}

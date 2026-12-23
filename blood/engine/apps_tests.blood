@@ -1,0 +1,106 @@
+namespace pinchd.apps
+
+const CHROME: str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+const RENDERER: str = "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/1/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)"
+const NODE: str = "/opt/homebrew/bin/node"
+const PYTHON: str = "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python"
+
+priv fn one(pid: u32, parent: u32, name: str, exe: str, cpu: f32, mb: u64) -> pinchd.Proc {
+    pinchd.Proc {
+        pid, parent: .Some(parent), name: name.clone(), exe: if exe.is_empty() { .None } else { .Some(exe.clone()) }
+        started_at_s: 1000 + pid.to_u64(), cpu_percent: cpu, memory_bytes: mb << 20
+    }
+}
+
+priv fn group(list: Vec<pinchd.Proc>, own: Option<str>) -> Vec<pinch.proto.AppUsage> {
+    let m: Map<u32, pinchd.Proc> = Map.new()
+    for p in list { m.insert(p.pid, p.clone()) }
+    top_apps(m, Set.new(), own, "/Users/me")
+}
+
+priv fn named(apps: Vec<pinch.proto.AppUsage>, name: str) -> Vec<pinch.proto.AppUsage> {
+    let out: Vec<pinch.proto.AppUsage> = []
+    for a in apps { if a.name == name { out.push(a.clone()) } }
+    out
+}
+
+test "groups helpers into their app and quits only the main process" {
+    let apps = group([
+        one(30, 20, "Google Chrome Helper (Renderer)", RENDERER, 80.0, 900)
+        one(20, 1, "Google Chrome", CHROME, 5.0, 300)
+        one(31, 20, "Google Chrome Helper (Renderer)", RENDERER, 40.0, 700)
+        one(40, 1, "node", NODE, 120.0, 200)
+        one(41, 1, "node", NODE, 0.0, 100)
+        one(50, 1, "Finder", "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder", 1.0, 150)
+        one(60, 1, "pinchd", "/Users/me/Applications/Pinch.app/Contents/MacOS/pinchd", 0.5, 20)
+        one(70, 1, "kernel_task", "", 30.0, 0)
+        one(80, 1, "Python", PYTHON, 2.0, 30)
+    ], .Some("/Users/me/Applications/Pinch.app"))
+    let chrome = named(apps, "Google Chrome")
+    assert chrome.len() == 1
+    assert chrome[0].app_bundle == .Some("/Applications/Google Chrome.app")
+    assert chrome[0].process_count == 3 && chrome[0].memory_bytes == 1900 << 20 && chrome[0].cpu_percent == 125.0
+    assert chrome[0].close == .Some(.Quit(20)) && chrome[0].instance.is_none()
+    assert named(apps, "node")[0].process_count == 2
+    for name in ["node", "Finder", "Pinch", "Python"] { assert named(apps, name)[0].close.is_none() }
+    assert named(apps, "kernel_task")[0].cpu_percent == 30.0
+}
+
+test "splits an agent's browser from the user's own" {
+    let theirs = one(200, 150, "Google Chrome", CHROME, 10.0, 400)
+    theirs.automated = true
+    let apps = group([
+        one(20, 1, "Google Chrome", CHROME, 5.0, 300)
+        one(21, 20, "Google Chrome Helper (Renderer)", RENDERER, 1.0, 700)
+        one(140, 1, "Cursor", "/Applications/Cursor.app/Contents/MacOS/Cursor", 1.0, 50)
+        one(150, 140, "node", NODE, 1.0, 50)
+        theirs
+        one(201, 200, "Google Chrome Helper (Renderer)", RENDERER, 60.0, 900)
+        one(202, 201, "Google Chrome Helper (Renderer)", RENDERER, 0.0, 100)
+    ], .None)
+    let chromes = named(apps, "Google Chrome")
+    assert chromes.len() == 2
+    let (agent, yours) = if chromes[0].instance == .Some(.Yours) { (chromes[1].clone(), chromes[0].clone()) } else { (chromes[0].clone(), chromes[1].clone()) }
+    assert yours.instance == .Some(.Yours) && yours.process_count == 2 && yours.memory_bytes == 1000 << 20
+    assert yours.close == .Some(.Quit(20))
+    assert agent.process_count == 3 && agent.memory_bytes == 1400 << 20 && agent.cpu_percent == 70.0
+    assert agent.close == .Some(.Terminate { pid: 200, started_at_s: 1200 })
+    assert agent.instance == .Some(.Automated(.Some("Cursor")))
+}
+
+test "keeps the heaviest apps by either measure" {
+    let list: Vec<pinchd.Proc> = []
+    for i in 0..40 {
+        let n = i.to_u32()
+        list.push(one(n + 2, 1, "p$n", "", if i == 0 { 300.0 } else { 0.0 }, i * 10))
+    }
+    let apps = group(list, .None)
+    assert apps.len() == 13
+    assert named(apps, "p0").len() == 1 && named(apps, "p39").len() == 1 && named(apps, "p1").is_empty()
+}
+
+priv fn owner(exe: str, parent: str, in_repo: bool) -> Option<str> {
+    owning_app(.Some(exe.clone()), .Some(parent.clone()), in_repo, "/Users/me")
+}
+
+test "servers belong to the installed app that runs them" {
+    let raycast = "/Applications/Raycast.app/Contents/MacOS/Raycast"
+    let xcode_python = "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python"
+    assert owner(NODE, raycast, false) == .Some("/Applications/Raycast.app")
+    assert owner(NODE, "/bin/zsh", false).is_none()
+    assert owner(NODE, raycast, true).is_none()
+    assert owner("/Users/me/Applications/Pinch.app/Contents/Frameworks/Helper.app/Contents/MacOS/Helper", raycast, false) == .Some("/Users/me/Applications/Pinch.app")
+    assert owner("/tmp/Applications/Other.app/Contents/MacOS/Other", "/bin/zsh", false).is_none()
+    assert owner(PYTHON, "/bin/zsh", false).is_none()
+    assert owner(xcode_python, "/bin/zsh", false).is_none()
+    assert owner(NODE, xcode_python, false).is_none()
+    assert owner("/Applications/Xcode.app/Contents/MacOS/Xcode", "/bin/zsh", false) == .Some("/Applications/Xcode.app")
+}
+
+test "finds the outer app bundle" {
+    assert app_bundle_path("/Applications/Example.app/Contents/Frameworks/Helper.app/Contents/MacOS/node") == .Some("/Applications/Example.app")
+    assert app_bundle_path(NODE).is_none()
+    assert app_bundle_path("--app=/Applications/Raycast.app").is_none()
+    assert app_bundle_path("/opt/my.application/node").is_none()
+    assert app_bundle_path("/home/.app/node").is_none()
+}

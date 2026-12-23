@@ -1,0 +1,322 @@
+/// The AppKit and UserNotifications calls the desktop shell makes, and the callbacks macOS makes
+/// back. A callback holds no engine state: it writes one line to a pipe that the main loop reads.
+/// Objects are plain handles that live until the surrounding autorelease pool ends, unless kept.
+namespace pinchd.desktop
+
+/// An Objective-C object. Blood stops the program if macOS hands back nil where this is declared, so
+/// anything that may be nil is an `Option<Obj>`.
+@repr(transparent) @derive(Copy)
+pub struct Obj { priv raw: u64 }
+
+@target(os: "macos")
+pub shareable extern service Kit {
+    @objc_class("NSApplication") fn app_class() -> objc.ObjcClass
+    @objc_class("NSStatusBar") fn bar_class() -> objc.ObjcClass
+    @objc_class("NSString") fn string_class() -> objc.ObjcClass
+    @objc_class("NSData") fn data_class() -> objc.ObjcClass
+    @objc_class("NSImage") fn image_class() -> objc.ObjcClass
+    @objc_class("NSColor") fn color_class() -> objc.ObjcClass
+    @objc_class("NSScreen") fn screen_class() -> objc.ObjcClass
+    @objc_class("NSDate") fn date_class() -> objc.ObjcClass
+    @objc_class("NSBundle") fn bundle_class() -> objc.ObjcClass
+    @objc_class("NSObject") fn object_class() -> objc.ObjcClass
+    @objc_class("NSMutableArray") fn array_class() -> objc.ObjcClass
+    @objc_class("NSSet") fn set_class() -> objc.ObjcClass
+    @objc_class("UNUserNotificationCenter") fn center_class() -> objc.ObjcClass
+    @objc_class("UNNotificationAction") fn action_class() -> objc.ObjcClass
+    @objc_class("UNNotificationCategory") fn category_class() -> objc.ObjcClass
+    @objc_class("UNMutableNotificationContent") fn content_class() -> objc.ObjcClass
+    @objc_class("UNNotificationSound") fn sound_class() -> objc.ObjcClass
+    @objc_class("UNNotificationRequest") fn request_class() -> objc.ObjcClass
+
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+    fn keep(o: Obj) -> Obj = "objc_retain"
+    @objc("new") fn make(cls: objc.ObjcClass) -> Obj
+
+    // Values
+    @objc("stringWithUTF8String:") fn string(cls: objc.ObjcClass, s: std.ffi.CStr) -> Obj
+    @objc("UTF8String") fn utf8(s: Obj) -> Option<std.ffi.CStr>
+    @objc("initWithBase64EncodedString:options:") fn data(data: Obj, text: Obj, options: u64) -> Obj
+    @objc("array") fn array(cls: objc.ObjcClass) -> Obj
+    @objc("addObject:") fn add(array: Obj, item: Obj)
+    @objc("count") fn count(array: Obj) -> u64
+    @objc("objectAtIndex:") fn item(array: Obj, i: u64) -> Obj
+    @objc("setWithObject:") fn set_of(cls: objc.ObjcClass, item: Obj) -> Obj
+    @objc("dateWithTimeIntervalSinceNow:") fn date_in(cls: objc.ObjcClass, seconds: f64) -> Obj
+
+    // The app and its event queue
+    @objc("sharedApplication") fn shared_app(cls: objc.ObjcClass) -> Obj
+    @objc("setActivationPolicy:") fn policy(app: Obj, policy: i64) -> bool
+    @objc("setDelegate:") fn set_delegate(of: Obj, delegate: Obj)
+    @objc("delegate") fn delegate(of: Obj) -> Obj
+    @objc("finishLaunching") fn finish_launching(app: Obj)
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:") fn next_event(app: Obj, mask: u64, until: Obj, mode: Obj, dequeue: bool) -> Option<Obj>
+    @objc("sendEvent:") fn send_event(app: Obj, event: Obj)
+    @objc("mainBundle") fn main_bundle(cls: objc.ObjcClass) -> Obj
+    @objc("bundleIdentifier") fn bundle_id(bundle: Obj) -> Option<Obj>
+
+    // The menu bar item
+    @objc("systemStatusBar") fn system_bar(cls: objc.ObjcClass) -> Obj
+    @objc("statusItemWithLength:") fn status_item(bar: Obj, length: f64) -> Obj
+    @objc("button") fn button(item: Obj) -> Obj
+    @objc("setTitle:") fn set_title(of: Obj, title: Obj)
+    @objc("setToolTip:") fn set_tooltip(button: Obj, text: Obj)
+    @objc("setImage:") fn set_image(button: Obj, image: Obj)
+    @objc("setImagePosition:") fn set_image_position(button: Obj, position: u64)
+    @objc("setTarget:") fn set_target(button: Obj, target: Obj)
+    @objc("setAction:") fn set_action(button: Obj, action: objc.ObjcSel)
+    @objc("window") fn window(button: Obj) -> Option<Obj>
+    @objc("frame") fn frame(of: Obj) -> objc.CgRect
+    @objc("screens") fn screens(cls: objc.ObjcClass) -> Obj
+
+    // The icon
+    @objc("alloc") fn alloc(cls: objc.ObjcClass) -> Obj
+    @objc("initWithData:") fn image_from(image: Obj, data: Obj) -> Option<Obj>
+    @objc("setSize:") fn set_size(image: Obj, move size: objc.CgSize)
+    @objc("setTemplate:") fn set_template(image: Obj, on: bool)
+    @objc("systemRedColor") fn red(cls: objc.ObjcClass) -> Obj
+    @objc("systemOrangeColor") fn orange(cls: objc.ObjcClass) -> Obj
+    @objc("set") fn use_color(color: Obj)
+    @objc("drawInRect:") fn draw_in(image: Obj, move rect: objc.CgRect)
+    fn fill(move rect: objc.CgRect, operation: u64) = "NSRectFillUsingOperation"
+    @objc_block("repeatable") fn drawing(f: () -> bool) -> objc.ObjcBlock<fn() -> bool>
+    @objc("imageWithSize:flipped:drawingHandler:") fn drawn(cls: objc.ObjcClass, move size: objc.CgSize, flipped: bool, draw: objc.ObjcBlock<fn() -> bool>) -> Obj
+
+    // Notifications
+    @objc("currentNotificationCenter") fn center(cls: objc.ObjcClass) -> Obj
+    @objc("actionWithIdentifier:title:options:") fn action(cls: objc.ObjcClass, id: Obj, title: Obj, options: u64) -> Obj
+    @objc("categoryWithIdentifier:actions:intentIdentifiers:options:") fn category(cls: objc.ObjcClass, id: Obj, actions: Obj, intents: Obj, options: u64) -> Obj
+    @objc("setNotificationCategories:") fn set_categories(center: Obj, categories: Obj)
+    @objc_block("repeatable") fn on_answer(f: (bool, Option<Obj>) -> ()) -> objc.ObjcBlock<fn(bool, Option<Obj>) -> ()>
+    @objc_block("repeatable") fn on_object(f: Obj -> ()) -> objc.ObjcBlock<fn(Obj) -> ()>
+    @objc_block("repeatable") fn on_error(f: Option<Obj> -> ()) -> objc.ObjcBlock<fn(Option<Obj>) -> ()>
+    @objc("requestAuthorizationWithOptions:completionHandler:") fn ask(center: Obj, options: u64, done: objc.ObjcBlock<fn(bool, Option<Obj>) -> ()>)
+    @objc("getNotificationSettingsWithCompletionHandler:") fn get_settings(center: Obj, done: objc.ObjcBlock<fn(Obj) -> ()>)
+    @objc("authorizationStatus") fn authorization(settings: Obj) -> i64
+    @objc("alertSetting") fn alert_setting(settings: Obj) -> i64
+    @objc("getDeliveredNotificationsWithCompletionHandler:") fn get_delivered(center: Obj, done: objc.ObjcBlock<fn(Obj) -> ()>)
+    @objc("removePendingNotificationRequestsWithIdentifiers:") fn remove_pending(center: Obj, ids: Obj)
+    @objc("removeDeliveredNotificationsWithIdentifiers:") fn remove_delivered(center: Obj, ids: Obj)
+    @objc("setBody:") fn set_body(content: Obj, text: Obj)
+    @objc("setCategoryIdentifier:") fn set_category(content: Obj, id: Obj)
+    @objc("setSound:") fn set_sound(content: Obj, sound: Obj)
+    @objc("defaultSound") fn default_sound(cls: objc.ObjcClass) -> Obj
+    @objc("requestWithIdentifier:content:trigger:") fn request(cls: objc.ObjcClass, id: Obj, content: Obj, trigger: Option<Obj>) -> Obj
+    @objc("addNotificationRequest:withCompletionHandler:") fn post(center: Obj, request: Obj, done: objc.ObjcBlock<fn(Option<Obj>) -> ()>)
+    @objc("localizedDescription") fn describe(error: Obj) -> Obj
+    @objc("actionIdentifier") fn action_id(response: Obj) -> Obj
+    @objc("notification") fn notification(response: Obj) -> Obj
+    @objc("request") fn request_of(notification: Obj) -> Obj
+    @objc("identifier") fn identifier(request: Obj) -> Obj
+
+    @objc_class("NSIndexSet") fn index_set_class() -> objc.ObjcClass
+    @objc("indexSetWithIndex:") fn index_set(cls: objc.ObjcClass, i: u64) -> Obj
+    @objc("enumerateIndexesUsingBlock:") fn each_index(set: Obj, block: Obj)
+
+    // Our own class
+    fn allocate_class(parent: objc.ObjcClass, name: std.ffi.CStr, extra: u64) -> objc.ObjcClass = "objc_allocateClassPair"
+    fn add_method(cls: objc.ObjcClass, name: objc.ObjcSel, code: u64, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn register_class(cls: objc.ObjcClass) = "objc_registerClassPair"
+    fn create(cls: objc.ObjcClass, extra: u64) -> Obj = "class_createInstance"
+    fn extra_of(o: Obj) -> u64 = "object_getIndexedIvars"
+
+    @c_symbol("pinchd_clicked") fn clicked_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("pinchd_will_present") fn will_present_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Obj, Obj, Obj) -> ()>
+    @c_symbol("pinchd_did_receive") fn did_receive_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Obj, Obj, Obj) -> ()>
+}
+
+// ---- strings ---------------------------------------------------------------
+
+priv fn ns(text: str) -> Obj needs { Kit } {
+    provide { std.mem.Arena } {
+        let c = (try std.ffi.CStr.from_str(text)).ok() ?? std.ffi.cstr_static("")
+        Kit.string(Kit.string_class(), c)
+    }
+}
+
+priv fn text_of(s: Obj) -> str needs { Kit } {
+    let .Some(c) = Kit.utf8(s) else { return "" }
+    (try c.to_str()).ok() ?? ""
+}
+
+priv fn strings(all: Vec<str>) -> Obj needs { Kit } {
+    let out = Kit.array(Kit.array_class())
+    for s in all { Kit.add(out, ns(s)) }
+    out
+}
+
+// ---- callbacks -------------------------------------------------------------
+
+/// One line to the main loop. Lines this short are written whole, from any thread.
+priv fn tell(pipe: i32, line: str) needs { std.os.Libc } {
+    let all = "$line\n"
+    let _ = try std.os.Libc.write(pipe, std.bytes.of_str(all).view_of())
+}
+
+/// Our one Objective-C object is the app's delegate, the icon's click target and the notification
+/// delegate. It carries two numbers for its callbacks: the pipe, and the window's pid.
+priv const PIPE: u64 = 0
+priv const WINDOW: u64 = 1
+
+priv fn slot(o: Obj, i: u64) -> u64 needs { Kit, std.Unsafe } { std.ffi.Ptr.from_raw<u64>(Kit.extra_of(o)).read_at(i) }
+priv fn set_slot(o: Obj, i: u64, value: u64) needs { Kit, std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(Kit.extra_of(o)).write_at(i, value) }
+priv fn pipe_of(this: std.ffi.Ptr<u8>) -> i32 needs { Kit, std.Unsafe } { slot(Obj { raw: this.raw() }, PIPE).to_i32() }
+
+/// Where the icon sits, in the top-left coordinates the window uses: its centre and lower edge.
+priv fn anchor(button: Obj) -> str needs { Kit } {
+    let .Some(window) = Kit.window(button) else { return "" }
+    let screens = Kit.screens(Kit.screen_class())
+    if Kit.count(screens) == 0 { return "" }
+    let f = Kit.frame(window)
+    // Screen 0 is the one with the menu bar; Cocoa's origin is its bottom-left.
+    let height = Kit.frame(Kit.item(screens, 0)).size.height
+    " ${f.origin.x + f.size.width / 2.0},${height - f.origin.y}"
+}
+
+@c_fn("pinchd_clicked")
+pub fn clicked(this: std.ffi.Ptr<u8>, cmd: objc.ObjcSel, sender: Obj) {
+    provide { Kit, std.os.Libc } { provide { std.Unsafe } { tell(pipe_of(this), "toggle${anchor(sender)}") } }
+}
+
+/// Call a block macOS handed us, with one number. Blood does not let a callback jump to a bare
+/// address, so Foundation makes the call: an index set hands each index it holds to a block, and a
+/// block that takes fewer arguments ignores the rest.
+priv fn call_block(block: Obj, value: u64) needs { Kit } { Kit.each_index(Kit.index_set(Kit.index_set_class(), value), block) }
+
+/// Show banners even when macOS thinks Pinch is the frontmost app.
+@c_fn("pinchd_will_present")
+pub fn will_present(this: std.ffi.Ptr<u8>, cmd: objc.ObjcSel, center: Obj, notification: Obj, done: Obj) {
+    // Sound, list and banner.
+    provide { Kit } { call_block(done, 2 | 8 | 16) }
+}
+
+@c_fn("pinchd_did_receive")
+pub fn did_receive(this: std.ffi.Ptr<u8>, cmd: objc.ObjcSel, center: Obj, response: Obj, done: Obj) {
+    provide { Kit, std.os.Libc } { provide { std.Unsafe } {
+        let action = text_of(Kit.action_id(response))
+        let id = text_of(Kit.identifier(Kit.request_of(Kit.notification(response))))
+        if action == "kill" || action == "keep" { tell(pipe_of(this), "$action $id") }
+        if action == "com.apple.UNNotificationDefaultActionIdentifier" { tell(pipe_of(this), "open") }
+        call_block(done, 0)
+    } }
+}
+
+priv fn add(cls: objc.ObjcClass, name: std.ffi.CStr, code: u64, types: std.ffi.CStr) needs { Kit, objc.Runtime } {
+    let _ = Kit.add_method(cls, objc.Runtime.sel_register(name), code, types)
+}
+
+priv fn make_delegate(pipe: i32) -> Obj needs { Kit, objc.Runtime, std.Unsafe } {
+    let cls = Kit.allocate_class(Kit.object_class(), std.ffi.cstr_static("PinchDelegate"), 0)
+    add(cls, std.ffi.cstr_static("clicked:"), Kit.clicked_cb().raw(), std.ffi.cstr_static("v@:@"))
+    let shown = std.ffi.cstr_static("userNotificationCenter:willPresentNotification:withCompletionHandler:")
+    add(cls, shown, Kit.will_present_cb().raw(), std.ffi.cstr_static("v@:@@@?"))
+    let answered = std.ffi.cstr_static("userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:")
+    add(cls, answered, Kit.did_receive_cb().raw(), std.ffi.cstr_static("v@:@@@?"))
+    Kit.register_class(cls)
+    let made = Kit.create(cls, 16)
+    set_slot(made, PIPE, pipe.to_u64())
+    made
+}
+
+// ---- the icon --------------------------------------------------------------
+
+/// `assets/brand/menu-bar.png` in base64. Replace it when that file changes.
+priv const ICON: str = "iVBORw0KGgoAAAANSUhEUgAAADAAAAAgCAYAAABU1PscAAADhklEQVR4nLVYPUwVQRD+7kASAwmYaENBJTEGEwqNUNKQEE2oNJZUUkiFpYTOWNAR6Cxo7KGQkFhQWliYvEhEDP5EjViokIAkIO+dGfLNy7jevdu9OyfZ7GNv55tvZnZndwHSJWYT6QQwA+ALgDUA9wAMoHoZIPYabc3QtssnV+zEWwBqABKn7QN4DmCS86IChFVnklj7KXZq5JDGrSX5awBWDVAdQIO9Nhlf5Pz2Ag6ozqKxUXdsqf1VcmrphH4YBnDogLqR0fFx6rQVcEB1xj3sJOQ0nOVExMFOs2SOUwATRkeXUZ/RDxXV6TPLR7Hdplxq5Bi7NjWdc5z4OwNIoyL9CxPFMg60EctipzXlNOdwbpIYAXDC1vAAWnD0i0gb+wWPwDUMvxGrL5E4B2DTIwoJAaSfcCNRQNrZTzjYednfJOdm5mc9ImDX6LE5C7zrc4rE7AfMOm+Vfctx1gJc5WDeWpY5Im8BbDtjRSRhv01MH7yIc04rklaey/zg68AWgCPql3UgJtaWpwNagSRr3SD5X57pa7DtEUDLb1GJDZk9g++zjMXp6wJyx1PR3cTLFVahZc9N7G7mu6L8KFDZzh0r4YTqjJWw/1gAnnmWTzcCkrFXAHo8948Vnd9DDPfuk9d0tYguvnuu/7QUfgPQa0iFOCDSS4zQANpMNDdwiPcnrNujznIIEdUZJVbeDSCr4XVgBnT9TZcg7zoxHbgPlOuuKD8NSKEaWKrgGqGiGEsBTtgLJeY9FVXpJYCuAhs3SyK2LmL7BFO5PpGD5IMBaiWn6w3AVwAH5kgvKwmxDohtbeXJG3HgI9dUHPDc7KFOVRloEDP32Wi+i5Pb8uMTb3i+np8H0G+Ml5WIfT+xfTMmnN+rA7u2LLUwVGflGORYmXuQimIMErueExjl+RPAu5gH2bznmtbvV5y/y0gSiKkZEM4/wD/OAtjwqAD6bf0/VKH1APsb5BzZw+SmB4AeIDvcdEqgDHkQa8fjQFVuwvWvQ1R/rHg+LQVoqMIn5ZBH7VdOKy55BZJoXDL/1DrOiMYRx6cqfNRPEfMoI+v6Xj4kx+ZDSiOg54A86x5w4hlToy1gB8e7K9jICftuYnakkI/I5ZDctshVvv0j6tBFAA95SrsRkffDDeNgWYmIJZj6NrFNOAgX4WQ5ZoqdcAHAfQCf+Xi4XQHhPBEbYktsim3hkMbtVP4AQFBpBQt72ugAAAAASUVORK5CYII="
+
+priv fn load_icon() -> Option<Obj> needs { Kit } {
+    let .Some(image) = Kit.image_from(Kit.alloc(Kit.image_class()), Kit.data(Kit.alloc(Kit.data_class()), ns(ICON), 0)) else { return .None }
+    Kit.set_size(image, objc.CgSize.new(24.0, 16.0))
+    Kit.set_template(image, true)
+    .Some(image)
+}
+
+/// Orange while the Mac struggles, red under critical memory pressure. The menu bar ignores a tint
+/// on a template image, so a strained icon is a coloured copy of the normal one.
+priv fn show_strain(button: Obj, icon: Option<Obj>, strain: Option<pinch.proto.Strain>) needs { Kit, std.os.Libc, objc.BlockRuntime, objc.BlockSys } {
+    let tooltip = "Pinch — local servers under control"
+    if strain is .Some(s) {
+        tooltip = if s.cause == .Memory { "Pinch — memory is running low. Click to see what's using it." } else { "Pinch — the CPU is maxed out. Click to see what's using it." }
+    }
+    Kit.set_tooltip(button, ns(tooltip))
+    let .Some(icon) = icon else { return }
+    let .Some(s) = strain else { Kit.set_image(button, icon); return }
+    // System colours are shared objects that are never freed, and the icon is ours for good.
+    let color = Kit.keep(if s.critical { Kit.red(Kit.color_class()) } else { Kit.orange(Kit.color_class()) })
+    // macOS passes the rectangle to draw in, but Blood 0.0.19 reads a struct argument of a block from
+    // the wrong place. It is always the whole icon, so the block does not take it.
+    let draw = Kit.drawing() {
+        Kit.draw_in(icon, objc.CgRect.new(0.0, 0.0, 24.0, 16.0))
+        Kit.use_color(color)
+        // Source atop: colour only what the icon covers.
+        Kit.fill(objc.CgRect.new(0.0, 0.0, 24.0, 16.0), 5)
+        true
+    }
+    let shown = Kit.drawn(Kit.image_class(), objc.CgSize.new(24.0, 16.0), false, draw)
+    Kit.set_template(shown, false)
+    objc.block_release(move draw)
+    Kit.set_image(button, shown)
+}
+
+// ---- notifications ---------------------------------------------------------
+
+priv const CATEGORY: str = "pinch.decision"
+
+priv fn the_center() -> Obj needs { Kit } { Kit.center(Kit.center_class()) }
+
+/// Ask macOS whether notifications are allowed; the answer arrives as a `status` line.
+priv fn refresh_status(pipe: i32) needs { Kit, std.os.Libc, objc.BlockRuntime, objc.BlockSys } {
+    let done = Kit.on_object() { settings =>
+        // 0 is "not asked yet"; both 2s mean allowed.
+        let word = if Kit.authorization(settings) == 0 { "undecided" } else if Kit.authorization(settings) == 2 && Kit.alert_setting(settings) == 2 { "enabled" } else { "disabled" }
+        tell(pipe, "status $word")
+    }
+    Kit.get_settings(the_center(), done)
+    objc.block_release(move done)
+}
+
+/// Register the Stop and Keep running buttons and ask for permission. macOS only allows this for a
+/// program inside an app bundle; returns whether it is.
+priv fn setup_notifications(delegate: Obj, pipe: i32) -> bool needs { Kit, std.os.Libc, objc.BlockRuntime, objc.BlockSys } {
+    if Kit.bundle_id(Kit.main_bundle(Kit.bundle_class())) is .None { return false }
+    let center = the_center()
+    Kit.set_delegate(center, delegate)
+    let buttons = Kit.array(Kit.array_class())
+    // Destructive buttons are drawn in red.
+    Kit.add(buttons, Kit.action(Kit.action_class(), ns("kill"), ns("Stop"), 2))
+    Kit.add(buttons, Kit.action(Kit.action_class(), ns("keep"), ns("Keep running"), 0))
+    let category = Kit.category(Kit.category_class(), ns(CATEGORY), buttons, Kit.array(Kit.array_class()), 0)
+    Kit.set_categories(center, Kit.set_of(Kit.set_class(), category))
+    let done = Kit.on_answer() { granted, _ => tell(pipe, if granted { "asked" } else { "refused" }) }
+    // Sound and alert.
+    Kit.ask(center, 2 | 4, done)
+    objc.block_release(move done)
+    refresh_status(pipe)
+    true
+}
+
+priv fn post(pipe: i32, id: str, title: str, body: str) needs { Kit, std.os.Libc, objc.BlockRuntime, objc.BlockSys } {
+    let content = Kit.make(Kit.content_class())
+    Kit.set_title(content, ns(title))
+    Kit.set_body(content, ns(body))
+    Kit.set_category(content, ns(CATEGORY))
+    Kit.set_sound(content, Kit.default_sound(Kit.sound_class()))
+    let done = Kit.on_error() { error => if error is .Some(e) { tell(pipe, "failed ${text_of(Kit.describe(e))}") } }
+    Kit.post(the_center(), Kit.request(Kit.request_class(), ns(id), content, .None), done)
+    objc.block_release(move done)
+}
+
+priv fn remove_notifications(ids: Vec<str>) needs { Kit } {
+    if ids.is_empty() { return }
+    Kit.remove_pending(the_center(), strings(ids))
+    Kit.remove_delivered(the_center(), strings(ids))
+}
+
+/// List what is on screen from an earlier engine, one `delivered` line each.
+priv fn list_delivered(pipe: i32) needs { Kit, std.os.Libc, objc.BlockRuntime, objc.BlockSys } {
+    let done = Kit.on_object() { all =>
+        for i in 0..Kit.count(all) { tell(pipe, "delivered ${text_of(Kit.identifier(Kit.request_of(Kit.item(all, i))))}") }
+    }
+    Kit.get_delivered(the_center(), done)
+    objc.block_release(move done)
+}

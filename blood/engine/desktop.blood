@@ -1,0 +1,218 @@
+/// The desktop shell: the menu bar icon, notifications with Stop and Keep running, the updater, and
+/// the window program it keeps ready. AppKit owns the main thread, so all of it runs in one loop
+/// there. Slow work is handed to other tasks.
+namespace pinchd.desktop
+
+/// An answer given on a notification.
+pub struct Answered { pub decision: str, pub answer: pinch.proto.DecisionAnswer }
+
+/// How long the loop waits for an event before it looks at the engine again.
+priv const TURN_S: f64 = 0.2
+priv const STATUS_EVERY_NS: u64 = 10_000_000_000
+
+priv struct Shell {
+    delegate: Obj
+    button: Obj
+    icon: Option<Obj>
+    pipe: i32
+    /// Installation variant, shown beside the icon.
+    label: str
+    /// Notifications work only inside an app bundle.
+    can_notify: bool = false
+    decisions: Vec<pinch.proto.Decision> = []
+    notified: Vec<str> = []
+    strain: Option<pinch.proto.Strain> = .None
+    updater: Option<Updater> = .None
+    /// The running window program, or empty.
+    window: Vec<std.sys.IoChild> = []
+    checked_ns: u64 = 0
+}
+
+// ---- the window ------------------------------------------------------------
+
+/// Start the window program unless it runs. It waits hidden, so a click shows it at once.
+priv fn ensure_window(mut s: Shell) needs { Kit, std.Unsafe, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !s.window.is_empty() && (try std.sys.IoChild.try_wait(mut s.window[0])).ok() is .Some(.None) { return }
+    drop_window(mut s)
+    let exe = "${pinch.paths.parent(pinch.home.self_exe() ?? "") ?? ""}/pinch-ui"
+    if !pinch.home.exists(exe) { std.sys.Stdio.eprintln("pinchd: pinch-ui not found next to pinchd"); return }
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, "--resident")
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let started = try std.sys.spawn_io(cmd, options)
+    match move started {
+        .Ok(child) => {
+            set_slot(s.delegate, WINDOW, std.sys.IoChild.pid(child).to_u64())
+            s.window.push(child)
+        }
+        .Err(_) => std.sys.Stdio.eprintln("pinchd: could not launch pinch-ui")
+    }
+}
+
+priv fn drop_window(mut s: Shell) needs { Kit, std.Unsafe, std.sys.Process } {
+    set_slot(s.delegate, WINDOW, 0)
+    if (try s.window.pop()).ok() is .Some(c) { std.sys.IoChild.abort(move c) }
+}
+
+priv fn put_away(move s: Shell) needs { std.sys.Process } {
+    let Shell { window, .. } = s
+    window.drain_with() { move c => std.sys.IoChild.abort(move c) }
+}
+
+/// Send the window `toggle` or `show`, with the icon's position when it is known.
+priv fn tell_window(mut s: Shell, line: str) needs { Kit, std.Unsafe, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    ensure_window(mut s)
+    let all = "$line\n"
+    if s.window.is_empty() { return }
+    if (try std.sys.IoChild.write_all(mut s.window[0], std.bytes.of_str(all).view_of())).is_err() { std.sys.Stdio.eprintln("pinchd: could not reach pinch-ui") }
+}
+
+// ---- following the engine --------------------------------------------------
+
+/// Show what changed since the last turn. Decisions restored from an earlier engine were announced
+/// then, so they only count towards the badge.
+priv fn follow(mut s: Shell, decisions: Vec<pinch.proto.Decision>, strain: Option<pinch.proto.Strain>, restored: bool)
+    needs { Kit, std.os.Libc, objc.BlockRuntime, objc.BlockSys } {
+    let gone: Vec<str> = []
+    for old in s.decisions { if !has(decisions, old.id) { gone.push(old.id.clone()) } }
+    if s.can_notify { remove_notifications(gone) }
+    let notified: Vec<str> = []
+    for id in s.notified { if has(decisions, id) { notified.push(id.clone()) } }
+    if restored { for d in decisions { notified.push(d.id.clone()) } }
+    s.notified = notified
+    if restored || decisions.len() != s.decisions.len() {
+        let count = if decisions.is_empty() { "" } else { " ${decisions.len()}" }
+        Kit.set_title(s.button, ns("${s.label}$count"))
+    }
+    s.decisions = decisions.clone()
+    if restored && s.can_notify { list_delivered(s.pipe) }
+    if restored || strain != s.strain { show_strain(s.button, s.icon, strain) }
+    s.strain = strain
+}
+
+pub fn has(decisions: Vec<pinch.proto.Decision>, id: str) -> bool {
+    for d in decisions { if d.id == id { return true } }
+    false
+}
+
+priv fn announce(mut s: Shell) needs { Kit, std.os.Libc, objc.BlockRuntime, objc.BlockSys } {
+    for d in s.decisions.clone() {
+        if s.notified.contains(d.id) { continue }
+        s.notified.push(d.id.clone())
+        post(s.pipe, d.id, "Still need ${d.process_name}?", d.reason)
+    }
+}
+
+// ---- the loop --------------------------------------------------------------
+
+/// The pipe callbacks speak through: the loop's end, then theirs.
+pub fn callback_pipe() -> (i32, i32) needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (from_mac, to_loop) = std.sys.Unix.pair_nonblocking()?
+    (std.os.into_raw(move from_mac), std.os.into_raw(move to_loop))
+}
+
+/// Run the menu bar app. Must be called on the main thread; never returns.
+pub fn run(reg: view std.sync.Mutex<pinchd.registry.Registry>, answers: view std.sync.Channel<Answered>, ready: view std.sync.Channel<bool>, install: pinch.home.Install, pipes: (i32, i32))
+    needs { std.sys.Host, std.os.Libc, Kit, Loader, Bridge, objc.Runtime, objc.BlockRuntime, objc.BlockSys, std.Unsafe } {
+    let from_mac = std.os.from_raw(pipes.0)
+    defer std.sys.Fs.close_quiet(move from_mac)
+    let pipe = pipes.1
+    let pool = Kit.pool_push()
+    let app = Kit.shared_app(Kit.app_class())
+    // Accessory: no Dock icon and no app menu.
+    let _ = Kit.policy(app, 1)
+    let delegate = make_delegate(pipe)
+    Kit.set_delegate(app, delegate)
+    let item = Kit.keep(Kit.status_item(Kit.system_bar(Kit.bar_class()), -1.0))
+    let s = Shell { delegate, button: Kit.keep(Kit.button(item)), icon: load_icon(), pipe, label: if install.cli.len() > 6 { " ${install.cli[6..]}" } else { "" } }
+    defer put_away(move s)
+    Kit.set_image_position(s.button, 2)
+    Kit.set_target(s.button, delegate)
+    Kit.set_action(s.button, objc.Runtime.sel_register(std.ffi.cstr_static("clicked:")))
+    s.can_notify = setup_notifications(delegate, pipe)
+    if !s.can_notify { std.sys.Stdio.eprintln("pinchd: not running from Pinch.app, so notifications are disabled") }
+    s.updater = load_updater()
+    Kit.finish_launching(app)
+    let (decisions, strain) = reg.with { mut r => (r.decisions.clone(), r.strain) }
+    follow(mut s, decisions, strain, true)
+    // Only now may sampling raise new decisions.
+    let _ = ready.send(true)
+    ensure_window(mut s)
+    // First launch from the desktop: open the window once, so its welcome card is seen.
+    let welcome_at: Option<u64> = if pinch.onboarding.needed(install) && !pinch.onboarding.detect(install.user_home).is_empty() { .Some(std.sys.Clock.now() + 1_000_000_000) } else { .None }
+    Kit.pool_pop(pool)
+
+    let heard = std.bytes.Bytes.new()
+    while true {
+        let turn = Kit.pool_push()
+        let until = Kit.date_in(Kit.date_class(), TURN_S)
+        let event = Kit.next_event(app, std.u64.MAX, until, ns("kCFRunLoopDefaultMode"), true)
+        if event is .Some(e) { Kit.send_event(app, e) }
+        for line in hear(from_mac, mut heard) { act(mut s, reg, answers, line) }
+        let (decisions, strain) = reg.with { mut r => (r.decisions.clone(), r.strain) }
+        follow(mut s, decisions, strain, false)
+        if s.can_notify {
+            let now = std.sys.Clock.now()
+            if now - s.checked_ns >= STATUS_EVERY_NS { refresh_status(pipe); s.checked_ns = now }
+            let allowed = reg.with { mut r => r.notifications == .Enabled }
+            if allowed { announce(mut s) }
+        }
+        if s.updater is .Some(u) { run_updater(u, reg) }
+        if welcome_at is .Some(at) && std.sys.Clock.now() >= at { tell_window(mut s, "show"); welcome_at = .None }
+        Kit.pool_pop(turn)
+    }
+}
+
+/// The complete lines callbacks have written since the last turn.
+priv fn hear(from_mac: std.os.Fd, mut heard: std.bytes.Bytes) -> Vec<str> needs { std.sys.Fs } {
+    while (try std.sys.Fs.read_some(from_mac, mut heard)).ok() is .Some(n) { if n == 0 { break } }
+    let all = heard.view_of().to_vec()
+    let out: Vec<str> = []
+    let from = 0u64
+    for i in 0..all.len() {
+        if all[i] != '\n' { continue }
+        out.push(std.text.from_utf8_lossy(all[from..i]))
+        from = i + 1
+    }
+    if from > 0 { heard = std.bytes.Bytes.from_vec(all[from..].to_vec()) }
+    out
+}
+
+priv fn act(mut s: Shell, reg: view std.sync.Mutex<pinchd.registry.Registry>, answers: view std.sync.Channel<Answered>, line: str)
+    needs { Kit, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio, objc.BlockRuntime, objc.BlockSys } {
+    let at = 0u64
+    while at < line.len() && line.byte(at) != ' ' { at += 1 }
+    let word = line[..at].clone()
+    let rest = if at < line.len() { line[at + 1..].clone() } else { "" }
+    match word {
+        "toggle" => tell_window(mut s, line)
+        "open" => tell_window(mut s, "show${anchor(s.button)}")
+        "kill" => { let _ = answers.send(Answered { decision: rest, answer: .Kill }) }
+        "keep" => { let _ = answers.send(Answered { decision: rest, answer: .Keep }) }
+        "status" => {
+            let now: pinch.proto.NotificationStatus = if rest == "enabled" { .Enabled } else if rest == "disabled" { .Disabled } else { .NotDetermined }
+            reg.with { mut r => r.notifications = now }
+        }
+        "asked" => refresh_status(s.pipe)
+        "refused" => {
+            std.sys.Stdio.eprintln("pinchd: notification permission was not granted")
+            refresh_status(s.pipe)
+        }
+        // On screen from an earlier engine, about something already settled.
+        "delivered" => if !has(s.decisions, rest) { remove_notifications([rest]) }
+        "failed" => std.sys.Stdio.eprintln("pinchd: notification delivery failed: $rest")
+        _ => {}
+    }
+}
+
+/// Carry out what the window asked for, and publish what Sparkle says.
+priv fn run_updater(u: Updater, reg: view std.sync.Mutex<pinchd.registry.Registry>) needs { Bridge } {
+    let ask = reg.with { mut r => r.update_ask.take() }
+    match ask {
+        .Some(.Check) => Bridge.check(u.check)
+        .Some(.Automatic(on)) => Bridge.set_automatic(u.set_automatic, if on { 1 } else { 0 })
+        .None => {}
+    }
+    let status = updater_status(u)
+    reg.with { mut r => r.updates = status.clone() }
+}

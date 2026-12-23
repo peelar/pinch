@@ -1,0 +1,103 @@
+/// Talking to the engine: one request per connection, starting it when nobody is home.
+namespace pinch_cli
+
+const REPLY_WAIT_NS: u64 = 30_000_000_000
+
+pub fn say(text: str) needs { std.sys.Stdio } {
+    let line = "$text\n"
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())
+}
+
+priv fn io(what: str, e: std.sys.IoError) -> pinch.home.Refused {
+    let why = pinch.home.io_text(e)
+    pinch.home.Refused { message: if what.is_empty() { why } else { "$what: $why" } }
+}
+
+/// Send one request to a running engine. Deleting removes whole checkouts one after another, so
+/// only that may take longer than half a minute.
+pub fn request(i: pinch.home.Install, req: pinch.proto.Request) -> pinch.proto.Response
+    needs { std.sys.Unix, std.sys.Fs, std.sys.Poll } fails { pinch.home.Refused } {
+    let wait: Option<u64> = if req is .DeleteLeftovers(_) { .None } else { .Some(REPLY_WAIT_NS) }
+    let text = "${std.json.encode(req)}\n"
+    let reply = try { exchange(i.socket(), text, wait)? } catch { e => fail io("engine is not running", e) }
+    if reply.is_empty() { fail pinch.home.Refused { message: "engine closed the connection without replying" } }
+    try { std.json.decode<pinch.proto.Response>(reply)? } catch {
+        std.json.Bad { at, expected, .. } => fail pinch.home.Refused { message: "unexpected reply: expected $expected at byte $at" }
+    }
+}
+
+priv fn exchange(socket: str, text: str, wait: Option<u64>) -> str needs { std.sys.Unix, std.sys.Fs, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(socket)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(fd), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let line = std.bytes.Bytes.new()
+    while true {
+        let ready: Vec<std.sys.PollEvent> = []
+        if std.sys.Poll.wait(mut poller, mut ready, wait)? == 0 { fail std.sys.IoError { kind: .TimedOut, path: socket.clone() } }
+        let had = line.len()
+        if std.sys.Fs.read_some(fd, mut line)? == 0 { break }
+        let all = line.view_of()
+        let ended = false
+        for i in had..all.len() { if all[i] == '\n' { ended = true } }
+        if ended { break }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+    std.text.from_utf8_lossy(line.view_of())
+}
+
+priv fn alive(i: pinch.home.Install) -> bool needs { std.sys.Unix, std.sys.Fs, std.sys.Poll } {
+    let version = pinch.proto.PROTOCOL_VERSION
+    (try request(i, .Hello(version))).ok() is .Some(.Hello(theirs)) && theirs == version
+}
+
+/// Like `request`, but starts the engine first if it isn't running, and turns its refusals into
+/// failures.
+pub fn call(i: pinch.home.Install, req: pinch.proto.Request) -> pinch.proto.Response
+    needs { std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Clock } fails { pinch.home.Refused } {
+    if !alive(i) { start_engine(i)? }
+    let reply = request(i, req)?
+    if reply is .Error(message) { fail pinch.home.Refused { message: message.clone() } }
+    reply
+}
+
+priv fn start_engine(i: pinch.home.Install)
+    needs { std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Clock } fails { pinch.home.Refused } {
+    let exe = pinch.home.self_exe() ?? ""
+    let engine = "${pinch.paths.parent(exe) ?? ""}/pinchd"
+    if !pinch.home.exists(engine) { fail pinch.home.Refused { message: "can't find pinchd next to $exe" } }
+    let log = "${i.state}/pinchd.log"
+    try { std.sys.Fs.make_dir_all(i.state)? } catch { e => fail io("", e) }
+    // Its own session, so it outlives this terminal.
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: log.clone(), append: true }, stderr: .MergeStdout
+        own_group: true, reset_sigpipe: true, detached: true
+    }
+    try {
+        let child = std.sys.spawn_io(std.sys.command(engine), options)?
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => {}
+            std.Result.Err { error: std.sys.IoDetachError { child: left, error: _ } } => {
+                std.sys.IoChild.abort(move left)
+                fail pinch.home.Refused { message: "failed to launch pinchd" }
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail io("failed to launch pinchd", std.sys.IoError { kind, path })
+        _ => ?
+    }
+    for _ in 0..100 {
+        if alive(i) { return }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    fail pinch.home.Refused { message: "engine did not come up; see $log" }
+}
+
+pub fn snapshot(i: pinch.home.Install) -> pinch.proto.SnapshotBody
+    needs { std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Clock } fails { pinch.home.Refused } {
+    let .Snapshot(body) = call(i, .Snapshot)? else { return unexpected()? }
+    body
+}
+
+pub fn unexpected<T>() -> T fails { pinch.home.Refused } { fail pinch.home.Refused { message: "unexpected reply" } }

@@ -1,0 +1,110 @@
+/// The command line: what agents and people can type after `pinch`.
+namespace pinch_cli
+
+@derive(cli.Command)
+pub struct Attribution {
+    @cli.Command(help: "Agent harness; use terminal for a manual start. Can also set PINCH_HARNESS")
+    harness: Option<str>
+    @cli.Command(help: "Conversation/session ID (or PINCH_THREAD_ID; Codex also reads CODEX_THREAD_ID)")
+    thread_id: Option<str>
+    @cli.Command(help: "Agent/subagent ID within a conversation (or PINCH_AGENT_ID)")
+    agent_id: Option<str>
+}
+
+@derive(cli.Command)
+pub enum DiskAction {
+    @cli.Command(root: true)
+    Show {
+        @cli.Command(help: "Scan again and wait for it, instead of showing the last scan")
+        refresh: bool
+        @cli.Command(help: "Also list everything Pinch keeps, with the reason")
+        all: bool
+    }
+    @cli.Command(help: "Delete leftovers that `disk` lists. Each is checked again first: worktrees go through `git worktree remove` and keep their branch, folders go to the Trash, and containers keep their volumes")
+    Delete {
+        @cli.Command(positional: true, help: "Leftovers by path or container name, as `disk` prints them")
+        ids: Vec<str>
+        @cli.Command(help: "Every leftover the last scan found safe to delete")
+        all: bool
+    }
+}
+
+@derive(cli.Command)
+pub enum Action {
+    @cli.Command(help: "Start a process unless an equivalent one is already running in this repo")
+    Ensure {
+        @cli.Command(help: "Name to register it under, e.g. `web`")
+        name: str
+        @cli.Command(help: "Who is starting it (or PINCH_OWNER)")
+        owner: Option<str>
+        attribution: Attribution
+        @cli.Command(help: "Runs to completion, like a test suite, instead of serving a port")
+        job: bool
+        @cli.Command(help: "Block until it is listening on a port, or until a job finishes")
+        wait: bool
+        @cli.Command(positional: true, trailing_var_arg: true, value_name: "COMMAND", help: "The command, after `--`")
+        command: Vec<str>
+    }
+    @cli.Command(help: "Start a process unconditionally (fails if the name is taken)")
+    Run {
+        name: str
+        owner: Option<str>
+        attribution: Attribution
+        @cli.Command(help: "Runs to completion, like a test suite, instead of serving a port")
+        job: bool
+        @cli.Command(positional: true, trailing_var_arg: true, value_name: "COMMAND", help: "The command, after `--`")
+        command: Vec<str>
+    }
+    @cli.Command(help: "List managed and discovered processes")
+    Ps
+    @cli.Command(help: "Show how busy the computer is: running jobs, the biggest processes Pinch did not start, what this project's jobs cost in their last successful run, and whether the user lets agents wait for each other")
+    Load
+    @cli.Command(help: "Show a process's logs")
+    Logs {
+        @cli.Command(positional: true, help: "Name, id, or port")
+        name: str
+        @cli.Command(default: "100")
+        tail: u64
+        @cli.Command(short: "f")
+        follow: bool
+        @cli.Command(help: "Only show lines containing this text")
+        grep: Option<str>
+    }
+    @cli.Command(help: "Stop a registered process and everything it spawned")
+    Stop { @cli.Command(positional: true) name: str }
+    @cli.Command(help: "Stop and start again with the same command")
+    Restart { @cli.Command(positional: true) name: str }
+    @cli.Command(help: "Block until a server is listening on a port, or until a job finishes")
+    Wait {
+        @cli.Command(positional: true, help: "Name or id; use the id for another agent's process")
+        name: str
+        @cli.Command(help: "Defaults to 60 for servers; jobs wait until they finish")
+        timeout_secs: Option<u64>
+    }
+    @cli.Command(help: "List decisions waiting for confirmation")
+    Inbox
+    @cli.Command(help: "Answer a pending decision")
+    Answer {
+        @cli.Command(positional: true) decision: str
+        @cli.Command(positional: true, help: "kill or keep") answer: str
+    }
+    @cli.Command(help: "Show what coding agents left on disk (worktrees, scratch folders, containers) and what Pinch can safely delete")
+    Disk { action: DiskAction }
+    @cli.Command(help: "Print how agents should use pinch, for this version")
+    Guide
+    @cli.Command(help: "Quit the engine (managed processes keep running)")
+    Quit
+    @cli.Command(help: "Detect agent harnesses and install the pinch skill")
+    Setup {
+        @cli.Command(short: "y", help: "Install for every detected harness without asking")
+        yes: bool
+    }
+}
+
+@derive(cli.Command)
+@cli.Command(name: "pinch", version: "pinch 0.9.1", about: "Keeps coding agents from wasting resources on duplicate and forgotten dev servers")
+pub struct Args {
+    @cli.Command(help: "Print machine-readable JSON")
+    json: bool
+    action: Action
+}

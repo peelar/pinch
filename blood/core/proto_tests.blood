@@ -1,0 +1,65 @@
+namespace pinch.proto
+
+priv fn snapshot_text() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text("../../scripts/fixtures/process-list.json")?
+    let raw = std.json.Cursor.new(std.bytes.of_str(text)).field("snapshot")?.raw()?
+    std.text.from_utf8_slice(raw)?
+}
+
+test "wire spelling matches serde" {
+    assert std.json.encode(ProcessKind.Pnpm) == "\"pnpm\""
+    assert std.json.encode(ProcessKind.Other("vite")) == "{\"other\":\"vite\"}"
+    assert std.json.decode<ProcessKind>("{\"other\":\"vite\"}")? == ProcessKind.Other("vite")
+    assert std.json.encode(Status.Running) == "{\"state\":\"running\"}"
+    assert std.json.encode(Status.Exited(.None)) == "{\"state\":\"exited\",\"code\":null}"
+    assert std.json.encode(AgentTool.T3Code) == "\"t3-code\""
+    assert std.json.encode(AgentTool.VibeKanban) == "\"vibe-kanban\""
+    assert std.json.encode(Outcome { ok: .Some("done") }) == "{\"Ok\":\"done\"}"
+    assert std.json.encode(Response.Logs("ready")) == "{\"type\":\"logs\",\"text\":\"ready\"}"
+    assert std.json.encode(Response.Ok) == "{\"type\":\"ok\"}"
+    assert std.json.encode(Close.Terminate { pid: 4, started_at_s: 5 }) == "{\"type\":\"terminate\",\"pid\":4,\"started_at_s\":5}"
+    assert std.json.encode(Metrics { cpu_percent: 12.3, memory_bytes: 7 }) == "{\"cpu_percent\":12.3,\"memory_bytes\":7}"
+    for (name, harness) in HARNESSES {
+        assert std.json.encode(harness) == "\"${name}\""
+        assert Harness.parse(name) == .Some(harness)
+    }
+}
+
+test "older records load with defaults" {
+    assert std.json.decode<Metrics>("{\"cpu_percent\": 1.0, \"rss_bytes\": 5}")?.memory_bytes == 5
+    let p = std.json.decode<ProcessInfo>("{\"id\":\"old\",\"name\":\"web\",\"kind\":\"pnpm\",\"origin\":\"managed\",\"status\":{\"state\":\"running\"},\"command\":[\"pnpm\",\"dev\"],\"cwd\":\"/r\",\"repo\":\"/r\",\"branch\":\"main\",\"owner\":null,\"pid\":1,\"ports\":[],\"started_at_ms\":1,\"last_output_ms\":null,\"log_path\":null,\"metrics\":null}")?
+    assert p.agent.is_none() && !p.job && p.peak.is_none() && p.project.is_none() && p.ended_at_ms.is_none()
+    let r = std.json.decode<Response>("{\"type\":\"snapshot\",\"processes\":[],\"decisions\":[]}")?
+    assert r is .Snapshot(body) && body.notifications == .Unavailable && !body.settings.agents_wait_for_jobs && body.system.cpu_percent.is_none()
+    assert std.json.decode<Request>("{\"type\":\"disk\"}")? is .Disk(false)
+}
+
+test "new starts require a known harness" {
+    let start = "{\"type\":\"ensure\",\"name\":\"web\",\"command\":[\"pnpm\",\"dev\"],\"cwd\":\"/tmp\",\"owner\":null"
+    assert (try std.json.decode<Request>("$start}")).is_err()
+    assert (try std.json.decode<Request>("$start,\"agent\":{\"harness\":\"made-up\"}}")).is_err()
+    let r = std.json.decode<Request>("$start,\"agent\":{\"harness\":\"claude-code\",\"thread_id\":\"abc\"},\"env\":{\"A\":\"b\"}}")?
+    assert r is .Ensure(spawn) && spawn.agent.harness == .ClaudeCode && spawn.agent.thread_id == .Some("abc") && spawn.env.lookup("A") == .Some("b")
+}
+
+test "the window's fixture snapshot survives a round trip" {
+    provide { std.sys.SystemFs } {
+        let once = std.json.encode(std.json.decode<Response>(snapshot_text()?)?)
+        assert once.starts_with("{\"type\":\"snapshot\",\"processes\":[{\"agent\":")
+        assert std.json.encode(std.json.decode<Response>(once)?) == once
+    }
+}
+
+test "kinds come from the executable name" {
+    assert ProcessKind.from_exe("/opt/homebrew/bin/pnpm") == .Pnpm
+    assert ProcessKind.from_exe("/Library/Frameworks/Python.framework/Versions/3.13/Python") == .Python
+    assert ProcessKind.from_exe("vite") == .Other("vite")
+}
+
+test "paths compare by component" {
+    assert pinch.paths.is_within("/a/b/c", "/a/b") && pinch.paths.is_within("/a/b", "/a/b/")
+    assert !pinch.paths.is_within("/a/bc", "/a/b")
+    assert pinch.paths.parent("/a") == .Some("/") && pinch.paths.parent("/").is_none()
+    assert pinch.paths.parent("/a/b/") == .Some("/a")
+    assert pinch.paths.last_component("/a/b/") == "b" && pinch.paths.app_name("/Applications/Raycast.app") == "Raycast"
+}

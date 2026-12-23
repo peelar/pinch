@@ -1,0 +1,271 @@
+/// The Unix-socket server: one JSON request per connection, one JSON line back.
+namespace pinchd.server
+
+/// The two locks every task of a running engine shares, and what never changes while it runs.
+/// They travel as separate parameters because Blood lends a lock to another thread, but not a
+/// struct that holds one.
+pub struct Config { pub install: pinch.home.Install, pub roots: pinchd.disk.Roots, pub stale_after_ms: u64 }
+
+/// One sampling pass. `lsof` and the process scan are slow, more so on a busy Mac, so both happen
+/// before the registry lock is taken and a snapshot never waits on them.
+pub fn tick(reg: view std.sync.Mutex<pinchd.registry.Registry>, smp: view std.sync.Mutex<Option<pinchd.sampler.Sampler>>, dsk: view std.sync.Mutex<pinchd.disk.State>, cfg: Config) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, pinchd.mac.Kernel } {
+    let listeners = pinchd.discovery.listeners()
+    let connected = pinchd.discovery.connected()
+    let s = borrow_sampler(smp)
+    let seen = pinchd.sampler.measure(mut s, cfg.install.user_home, listeners, connected)
+    let stale_after_ms = cfg.stale_after_ms
+    let cwds: Vec<str> = []
+    for p in s.procs.values_view() { if p.cwd is .Some(cwd) { cwds.push(cwd.clone()) } }
+    dsk.with { mut d => d.busy = cwds.clone() }
+    s.servers = reg.with { mut r => pinchd.sampler.apply(mut r, s.procs, seen, stale_after_ms) }
+    let back: Option<pinchd.sampler.Sampler> = .Some(s)
+    smp.with { mut slot => std.mem.swap(mut slot, mut back) }
+}
+
+/// Take the sampler, waiting for a pass that is already under way.
+priv fn borrow_sampler(smp: view std.sync.Mutex<Option<pinchd.sampler.Sampler>>) -> pinchd.sampler.Sampler needs { std.sys.Clock } {
+    loop {
+        let got = smp.with { mut slot => slot.take() }
+        if got is .Some(s) { return s }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// A reply, and process groups that were asked to end. The caller answers first and then makes
+/// sure they are gone.
+priv struct Outcome { reply: pinch.proto.Response, ending: Vec<u32> = [], quit: bool = false }
+
+/// Give groups five seconds after SIGTERM, then SIGKILL what is left.
+pub fn see_off(groups: Vec<u32>) needs { std.sys.Clock, pinchd.mac.Kernel } {
+    for _ in 0..100 {
+        if !any_alive(groups) { return }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    for g in groups { let _ = pinchd.mac.signal_group(g, pinchd.mac.SIGKILL) }
+}
+
+priv fn any_alive(groups: Vec<u32>) -> bool needs { pinchd.mac.Kernel } {
+    for g in groups { if pinchd.mac.signal_group(g, 0) { return true } }
+    false
+}
+
+priv fn restart(reg: view std.sync.Mutex<pinchd.registry.Registry>, target: str) -> pinch.proto.ProcessInfo
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, pinchd.mac.Kernel } fails { pinch.home.Refused } {
+    let (spawn, group) = reg.with_try { mut r => pinchd.registry.restart_plan(r, target)? }
+    if group is .Some(pid) {
+        let _ = pinchd.mac.signal_group(pid, pinchd.mac.SIGTERM)
+        // Wait without holding the lock, so the new process can have the port.
+        see_off([pid])
+        for _ in 0..20 {
+            if !pinchd.mac.signal(pid, 0) { break }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+    }
+    reg.with_try { mut r => pinchd.registry.start_again(mut r, spawn)? }
+}
+
+const LOG_WINDOW: u64 = 262_144
+
+/// The last `count` lines of a file, from its last 256 KB.
+pub fn tail_lines(path: str, count: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let size = std.sys.Fs.size(file)?
+    let start = pinchd.minus(size, LOG_WINDOW)
+    let bytes = std.sys.Fs.read_exact_at(file, start, size - start)?
+    let lines = std.text.from_utf8_lossy(bytes[..]).lines()
+    // The first line of a window was probably cut.
+    let first: u64 = if start > 0 && !lines.is_empty() { 1 } else { 0 }
+    let from = std.num.max(first, pinchd.minus(lines.len(), count))
+    std.text.join(lines[from..].to_vec(), "\n")
+}
+
+priv fn logs(reg: view std.sync.Mutex<pinchd.registry.Registry>, target: str, tail: u64) -> str needs { std.sys.Fs } fails { pinch.home.Refused } {
+    let path = reg.with_try { mut r => pinchd.registry.log_path(r, target)? }
+    try { tail_lines(path, tail)? } catch {
+        std.sys.IoError { kind, path: at } => pinchd.registry.refuse(pinch.home.io_text(std.sys.IoError { kind, path: at }))?
+    }
+}
+
+priv fn dispatch(reg: view std.sync.Mutex<pinchd.registry.Registry>, smp: view std.sync.Mutex<Option<pinchd.sampler.Sampler>>, dsk: view std.sync.Mutex<pinchd.disk.State>, asked: view std.sync.Channel<bool>, folders: view std.sync.Channel<str>, cfg: Config, request: pinch.proto.Request) -> Outcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, pinchd.mac.Kernel } fails { pinch.home.Refused } {
+    match request {
+        .Hello(_) => Outcome { reply: .Hello(pinch.proto.PROTOCOL_VERSION) }
+        .Ensure(spawn) => {
+            let (process, already_running) = reg.with_try { mut r => pinchd.registry.ensure(mut r, spawn)? }
+            Outcome { reply: .Ensured { process, already_running } }
+        }
+        .Run(spawn) => Outcome { reply: .Process(reg.with_try { mut r => pinchd.registry.run(mut r, spawn)? }) }
+        .Snapshot => {
+            let disk = dsk.with { mut d => pinchd.disk.report(d) }.summary()
+            Outcome { reply: .Snapshot(reg.with { mut r => pinchd.registry.snapshot(r, disk) }) }
+        }
+        .Disk(refresh) => {
+            if refresh { let _ = asked.send(true) }
+            let report = dsk.with { mut d => pinchd.disk.report(d) }
+            report.scanning = report.scanning || refresh
+            Outcome { reply: .Disk(report) }
+        }
+        .DeleteLeftovers(ids) => Outcome { reply: .LeftoversDeleted(pinchd.disk.delete(ids, cfg.roots, dsk, folders)) }
+        .CheckForUpdates => {
+            reg.with_try { mut r => pinchd.registry.ask_updater(mut r, .Check)? }
+            Outcome { reply: .Ok }
+        }
+        .SetAutomaticUpdateChecks(on) => {
+            reg.with_try { mut r => pinchd.registry.ask_updater(mut r, .Automatic(on))? }
+            Outcome { reply: .Ok }
+        }
+        .SetSettings(settings) => {
+            reg.with_try { mut r => pinchd.registry.set_settings(mut r, settings)? }
+            Outcome { reply: .Ok }
+        }
+        .Stop(name) => {
+            let (process, group) = reg.with_try { mut r => pinchd.registry.stop(mut r, name)? }
+            Outcome { reply: .Process(process), ending: listed(group) }
+        }
+        .StopDiscovered(process) => Outcome { reply: .Process(reg.with_try { mut r => pinchd.registry.stop_discovered(r, process)? }) }
+        .TerminateApp { pid, started_at_s } => {
+            reg.with_try { mut r => pinchd.registry.terminate_app(r, pid, started_at_s)? }
+            Outcome { reply: .Ok }
+        }
+        .StopWorkload(id) => Outcome { reply: .Ok, ending: reg.with_try { mut r => pinchd.registry.stop_workload(mut r, id)? } }
+        .Recognize(process) => {
+            reg.with_try { mut r => pinchd.registry.recognize(mut r, process.id, true)? }
+            Outcome { reply: .Ok }
+        }
+        .Unrecognize(process) => {
+            reg.with_try { mut r => pinchd.registry.recognize(mut r, process.id, false)? }
+            Outcome { reply: .Ok }
+        }
+        .Clear(name) => {
+            reg.with_try { mut r => pinchd.registry.clear(mut r, name)? }
+            Outcome { reply: .Ok }
+        }
+        .Restart(name) => Outcome { reply: .Process(restart(reg, name)?) }
+        .Logs { name, tail } => Outcome { reply: .Logs(logs(reg, name, tail ?? 200)?) }
+        .Answer { decision, answer } => {
+            Outcome { reply: .Ok, ending: settle(reg, smp, dsk, cfg, decision, answer)? }
+        }
+        .Shutdown => Outcome { reply: .Ok, quit: true }
+    }
+}
+
+/// Look once more before acting on an answer: the process may have woken up or gone.
+priv fn settle(reg: view std.sync.Mutex<pinchd.registry.Registry>, smp: view std.sync.Mutex<Option<pinchd.sampler.Sampler>>, dsk: view std.sync.Mutex<pinchd.disk.State>, cfg: Config, decision: str, answer: pinch.proto.DecisionAnswer) -> Vec<u32>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, pinchd.mac.Kernel } fails { pinch.home.Refused } {
+    tick(reg, smp, dsk, cfg)
+    listed(reg.with_try { mut r => pinchd.registry.answer(mut r, decision, answer)? })
+}
+
+/// Apply answers given on notifications, away from the main thread.
+pub fn settle_forever(reg: view std.sync.Mutex<pinchd.registry.Registry>, smp: view std.sync.Mutex<Option<pinchd.sampler.Sampler>>, dsk: view std.sync.Mutex<pinchd.disk.State>, cfg: Config, answers: view std.sync.Channel<pinchd.desktop.Answered>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, pinchd.mac.Kernel } {
+    while (try answers.recv()).ok() is .Some(a) {
+        try { see_off(settle(reg, smp, dsk, cfg, a.decision, a.answer)?) } catch {
+            pinch.home.Refused { message } => std.sys.Stdio.eprintln("pinchd: could not answer ${a.decision}: $message")
+        }
+    }
+}
+
+priv fn listed(group: Option<u32>) -> Vec<u32> { if group is .Some(g) { [g] } else { [] } }
+
+/// Read one line. A client that sends none within the socket's lifetime just closes.
+priv fn read_line(fd: std.os.Fd) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    while true {
+        let had = line.len()
+        if std.sys.Fs.read_some(fd, mut line)? == 0 { break }
+        let all = line.view_of()
+        let ended = false
+        for i in had..all.len() { if all[i] == '\n' { ended = true } }
+        if ended { break }
+    }
+    std.text.from_utf8_lossy(line.view_of())
+}
+
+priv fn handle(reg: view std.sync.Mutex<pinchd.registry.Registry>, smp: view std.sync.Mutex<Option<pinchd.sampler.Sampler>>, dsk: view std.sync.Mutex<pinchd.disk.State>, asked: view std.sync.Channel<bool>, folders: view std.sync.Channel<str>, cfg: Config, fd: std.os.Fd) -> Outcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, pinchd.mac.Kernel } fails { std.sys.IoError } {
+    let line = read_line(fd)?
+    let outcome = try {
+        dispatch(reg, smp, dsk, asked, folders, cfg, std.json.decode<pinch.proto.Request>(line)?)?
+    } catch {
+        pinch.home.Refused { message } => Outcome { reply: .Error(message) }
+        std.json.Bad { at, expected, .. } => Outcome { reply: .Error("bad request: expected $expected at byte $at") }
+    }
+    let text = std.json.encode(outcome.reply)
+    text.push("\n")
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+    outcome
+}
+
+/// Serve clients one after another. Several of these run at once, so a slow request, such as a
+/// restart that waits for the old process, holds up nobody else.
+pub fn serve(reg: view std.sync.Mutex<pinchd.registry.Registry>, smp: view std.sync.Mutex<Option<pinchd.sampler.Sampler>>, dsk: view std.sync.Mutex<pinchd.disk.State>, asked: view std.sync.Channel<bool>, folders: view std.sync.Channel<str>, cfg: Config, clients: view std.sync.Channel<i32>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, pinchd.mac.Kernel } {
+    while (try clients.recv()).ok() is .Some(raw) {
+        let .Some(o) = (try serve_one(reg, smp, dsk, asked, folders, cfg, raw)).ok() else { continue }
+        if o.quit {
+            // Managed processes live on.
+            let _ = try std.sys.Fs.remove(cfg.install.socket())
+            std.sys.Process.exit(0)
+        }
+        if !o.ending.is_empty() { see_off(o.ending) }
+    }
+}
+
+priv fn serve_one(reg: view std.sync.Mutex<pinchd.registry.Registry>, smp: view std.sync.Mutex<Option<pinchd.sampler.Sampler>>, dsk: view std.sync.Mutex<pinchd.disk.State>, asked: view std.sync.Channel<bool>, folders: view std.sync.Channel<str>, cfg: Config, raw: i32) -> Outcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, pinchd.mac.Kernel } fails { std.sys.IoError } {
+    let client = std.os.from_raw(raw)
+    defer std.sys.Fs.close_quiet(move client)
+    handle(reg, smp, dsk, asked, folders, cfg, client)?
+}
+
+/// Accept clients and hand them to whichever server is free. Waiting through a poller lends this
+/// task's thread to others; a bare accept would not.
+pub fn accept_forever(raw: i32, clients: view std.sync.Channel<i32>) needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
+    let listener = std.os.from_raw(raw)
+    defer std.sys.Fs.close_quiet(move listener)
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    while true {
+        ready.clear()
+        if std.sys.Poll.wait(mut poller, mut ready, .None)? == 0 { continue }
+        let got = try std.os.unix_accept(listener)
+        match move got {
+            .Ok(client) => { let _ = clients.send(std.os.into_raw(move client)) }
+            // Out of descriptors, most likely; the running requests will free some.
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(50))
+        }
+    }
+}
+
+pub fn sample_forever(reg: view std.sync.Mutex<pinchd.registry.Registry>, smp: view std.sync.Mutex<Option<pinchd.sampler.Sampler>>, dsk: view std.sync.Mutex<pinchd.disk.State>, cfg: Config, ready: view std.sync.Channel<bool>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, pinchd.mac.Kernel } {
+    // The desktop shell must first take in the decisions an earlier engine left.
+    let _ = try ready.recv()
+    while true {
+        tick(reg, smp, dsk, cfg)
+        std.sys.Clock.sleep(std.time.seconds(2))
+    }
+}
+
+/// Record how children end as soon as the kernel says one did.
+pub fn collect_forever(reg: view std.sync.Mutex<pinchd.registry.Registry>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.os.KqueueSys, pinchd.mac.Kernel } fails { std.sys.IoError, std.os.Errno } {
+    let kq = std.os.KqueueSys.kqueue()?
+    let change = std.os.Kevent64 {
+        ident: std.os.SIGCHLD.to_u64(), filter: std.os.EVFILT_SIGNAL, flags: std.os.EV_ADD | std.os.EV_CLEAR, udata: 0
+    }
+    let event = change
+    let _ = std.os.KqueueSys.kevent64_one(kq, change, 1, mut event, 0, 0, .None)?
+    // Waiting through a poller lends this task's thread to others; a bare kevent call would not.
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register(mut poller, kq, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    while true {
+        ready.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .None)?
+        let _ = std.os.KqueueSys.kevent64_one(kq, change, 0, mut event, 1, 0, .Some(std.os.Timespec { sec: 0, nsec: 0 }))?
+        reg.with { mut r => pinchd.registry.reap(mut r) }
+    }
+}

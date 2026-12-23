@@ -1,0 +1,49 @@
+/// Terminal onboarding: offer to install the pinch skill into the agent harnesses found here.
+namespace pinch_cli
+
+/// Yes unless the answer is no, or cannot be read.
+priv fn ask(question: str) -> bool needs { std.sys.Stdio } {
+    let prompt = "$question [Y/n] "
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(prompt).view_of())
+    let line = std.bytes.Bytes.new()
+    while true {
+        // One byte at a time, so the next question finds its own answer.
+        let .Some(n) = (try std.sys.Stdio.read_in_max(mut line, 1)).ok() else { return false }
+        if n == 0 || line.view_of()[line.len() - 1] == '\n' { break }
+    }
+    let answer = std.text.lower(std.text.from_utf8_lossy(line.view_of()).trim())
+    answer != "n" && answer != "no"
+}
+
+/// `pinch setup`. With `yes`, installs for every detected harness without asking.
+pub fn setup(i: pinch.home.Install, yes: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { pinch.home.Refused } {
+    let found = pinch.onboarding.detect(i.user_home)
+    if found.is_empty() {
+        say("No agent harness detected (looked for Claude Code and Codex).")
+        say("The skill lives in skill/SKILL.md; copy it where your agent reads skills.")
+    } else {
+        let names: Vec<str> = []
+        for f in found { names.push(f.name.clone()) }
+        say("Hi! pinch found: ${std.text.join(names, ", ")}.")
+        say("The pinch skill teaches agents to start servers and long-running jobs through pinch.\n")
+        for f in found {
+            let verb = if f.installed { "Update" } else { "Install" }
+            if !yes && !ask("$verb the pinch skill for ${f.name}?") { continue }
+            try {
+                std.sys.Fs.make_dir_all(pinch.paths.parent(f.skill) ?? "/")?
+                std.sys.Fs.write(f.skill, std.bytes.of_str(SKILL).view_of().to_vec())?
+            } catch { e => fail io("", e) }
+            say("  ✓ ${f.skill}")
+        }
+    }
+    let _ = try std.sys.Fs.make_dir_all(i.state)
+    let _ = pinch.home.replace("${i.state}/onboarded", "")
+}
+
+/// First interactive use: offer setup once. Silent when piped, in JSON mode, or already done, so
+/// agents are never blocked on a prompt.
+pub fn first_run(i: pinch.home.Install, json: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if json || !pinch.onboarding.needed(i) || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { return }
+    try { setup(i, false)? } catch { pinch.home.Refused { message } => std.sys.Stdio.eprintln("pinch: setup skipped: $message") }
+    say("")
+}

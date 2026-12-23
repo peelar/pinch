@@ -1,0 +1,476 @@
+/// Types shared by the engine and its clients, and the messages they exchange over the engine's
+/// Unix socket as newline-delimited JSON. They mirror `crates/proto` exactly, so the Rust window
+/// and CLI can talk to this engine and either engine can read the other's state files.
+namespace pinch.proto
+
+/// Bumped on any breaking change to `Request` or `Response`.
+pub const PROTOCOL_VERSION: u32 = 12
+
+/// What launched the process, inferred from its command line.
+@derive(Eq)
+pub enum ProcessKind { Pnpm, Npm, Yarn, Bun, Node, Python, Cargo, Other(str) }
+
+/// Infer the kind from an executable name (`pnpm`, `/usr/bin/python3`, …).
+pub fn ProcessKind.from_exe(exe: str) -> ProcessKind {
+    let base = pinch.paths.file_name(exe)
+    let lower = std.text.ascii_lower_str(base)
+    if lower == "pnpm" || lower == "pnpx" { return .Pnpm }
+    if lower == "npm" || lower == "npx" { return .Npm }
+    if lower == "yarn" { return .Yarn }
+    if lower == "bun" || lower == "bunx" { return .Bun }
+    if lower == "node" || lower == "deno" { return .Node }
+    if lower == "cargo" { return .Cargo }
+    if lower.starts_with("python") || lower == "uv" || lower == "uvicorn" { return .Python }
+    .Other(base)
+}
+
+@derive(std.Json)
+priv struct OtherKind { other: str }
+
+/// Serde writes `Other("vite")` as `{"other":"vite"}` and every other kind as its label.
+impl std.Json for ProcessKind {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Other(name) => std.Json.to_json(OtherKind { other: name.clone() }, mut out, mut at)
+            _ => std.Json.to_json(x.label(), mut out, mut at)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        while at < bytes.len() && (bytes[at] == ' ' || bytes[at] == '\n' || bytes[at] == '\t' || bytes[at] == '\r') { at += 1 }
+        let start = at
+        if at < bytes.len() && bytes[at] == '{' {
+            let wire: OtherKind = std.Json.from_json_at(bytes, mut at, depth)?
+            return .Other(wire.other)
+        }
+        let name: str = std.Json.from_json_at(bytes, mut at, depth)?
+        let known: Vec<ProcessKind> = [.Pnpm, .Npm, .Yarn, .Bun, .Node, .Python, .Cargo]
+        for kind in known {
+            if kind.label() == name { return kind.clone() }
+        }
+        fail std.json.Bad { at: start, expected: "a process kind", found: .Str }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a process kind", found: .Missing } }
+}
+
+pub fn ProcessKind.label(k: ProcessKind) -> str {
+    match k {
+        .Pnpm => "pnpm"
+        .Npm => "npm"
+        .Yarn => "yarn"
+        .Bun => "bun"
+        .Node => "node"
+        .Python => "python"
+        .Cargo => "cargo"
+        .Other(name) => name.clone()
+    }
+}
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "snake_case", tag: "state")
+pub enum Status {
+    Running
+    /// Several staleness signals agree; a decision is pending.
+    Stale
+    Exited { code: Option<i32> }
+}
+
+pub fn Status.is_alive(s: Status) -> bool { !(s is .Exited(_)) }
+
+/// Managed processes have logs; unmanaged ones were discovered listening on a port.
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "snake_case")
+pub enum Origin { Managed, Unmanaged }
+
+/// Attribution supplied by the caller, never inferred from runtime names.
+@derive(std.Json, Copy, Eq, Ord)
+@std.Json(rename_all: "kebab-case")
+pub enum Harness {
+    ClaudeCode
+    Codex
+    Cursor
+    GeminiCli
+    Copilot
+    @std.Json(rename: "opencode") OpenCode
+    Zeron
+    Terminal
+}
+
+pub const HARNESSES: [(str, Harness); 8] = [
+    ("claude-code", Harness.ClaudeCode)
+    ("codex", Harness.Codex)
+    ("cursor", Harness.Cursor)
+    ("gemini-cli", Harness.GeminiCli)
+    ("copilot", Harness.Copilot)
+    ("opencode", Harness.OpenCode)
+    ("zeron", Harness.Zeron)
+    ("terminal", Harness.Terminal)
+]
+
+pub fn Harness.parse(value: str) -> Option<Harness> {
+    for (name, harness) in HARNESSES {
+        if name == value { return .Some(harness) }
+    }
+    .None
+}
+
+pub fn Harness.label(h: Harness) -> str {
+    match h {
+        .ClaudeCode => "Claude Code"
+        .Codex => "Codex"
+        .Cursor => "Cursor"
+        .GeminiCli => "Gemini CLI"
+        .Copilot => "Copilot"
+        .OpenCode => "OpenCode"
+        .Zeron => "Zeron"
+        .Terminal => "Terminal"
+    }
+}
+
+@derive(std.Json, Eq, Ord)
+pub struct AgentMetadata { pub harness: Harness, pub thread_id: Option<str>, pub agent_id: Option<str> }
+
+/// Summed over the whole process tree (e.g. pnpm → node).
+@derive(std.Json, Copy, Eq)
+pub struct Metrics {
+    pub cpu_percent: f32
+    /// Memory as Activity Monitor reports it.
+    @std.Json(alias: "rss_bytes") pub memory_bytes: u64
+}
+
+@derive(std.Json)
+pub struct ProcessInfo {
+    pub agent: Option<AgentMetadata> = .None
+    pub id: str
+    pub name: str
+    pub kind: ProcessKind
+    pub origin: Origin
+    /// A discovered process that is expected: run by its `app`, or marked until it exits.
+    pub recognized: bool = false
+    pub status: Status
+    pub command: Vec<str>
+    pub cwd: str
+    pub executable: Option<str> = .None
+    /// App bundle containing the executable or a command-line path.
+    pub app_bundle: Option<str> = .None
+    /// Nearest ancestor app, distinct from the app containing this executable.
+    pub launcher_app: Option<str> = .None
+    /// Installed app that runs this discovered server itself.
+    pub app: Option<str> = .None
+    /// Repository root the process belongs to; the scope of `ensure`.
+    pub repo: Option<str>
+    /// Main checkout shared by all worktrees of `repo`.
+    pub project: Option<str> = .None
+    pub branch: Option<str>
+    pub owner: Option<str>
+    pub pid: Option<u32>
+    pub ports: Vec<u16>
+    pub started_at_ms: u64
+    /// Last time the process wrote to its log (managed processes only).
+    pub last_output_ms: Option<u64>
+    pub log_path: Option<str>
+    pub metrics: Option<Metrics>
+    /// Runs to completion, such as a test suite, instead of serving a port.
+    pub job: bool = false
+    /// Highest CPU and memory seen in each sample while it ran.
+    pub peak: Option<Metrics> = .None
+    /// When the engine saw it exit on its own.
+    pub ended_at_ms: Option<u64> = .None
+}
+
+/// The latest completed run of a job in one project.
+@derive(std.Json)
+pub struct JobRun {
+    pub project: str
+    pub name: str
+    pub command: Vec<str>
+    pub peak: Metrics
+    pub duration_ms: u64
+    pub exit_code: i32
+    pub finished_at_ms: u64
+}
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "snake_case")
+pub enum MemoryPressure { Normal, Warning, Critical }
+
+/// Cached whole-computer counters, sampled by the engine independently of clients.
+@derive(std.Json, Copy)
+pub struct SystemMetrics {
+    pub cpu_percent: Option<f32> = .None
+    pub memory_used_bytes: u64 = 0
+    pub memory_total_bytes: u64 = 0
+    pub memory_available_bytes: u64 = 0
+    pub swap_used_bytes: u64 = 0
+    pub sampled_at_ms: u64 = 0
+    pub memory_pressure: Option<MemoryPressure> = .None
+}
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "snake_case", tag: "type")
+pub enum Close {
+    /// Ask the app's main process to quit the normal way, as the Dock does.
+    Quit { pid: u32 }
+    /// Send SIGTERM to this process; its helpers exit with it.
+    Terminate { pid: u32, started_at_s: u64 }
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "snake_case", tag: "type")
+pub enum Instance {
+    /// The one the user opened.
+    Yours
+    /// Driven by automation, such as an agent's browser.
+    Automated { launched_by: Option<str> }
+}
+
+pub fn Instance.label(i: Instance) -> str {
+    match i {
+        .Yours => "yours"
+        .Automated(.Some(by)) => "agent's browser · started by $by"
+        .Automated(.None) => "agent's browser"
+    }
+}
+
+/// Whole-computer usage of one app, one instance of it, or all processes sharing a name.
+@derive(std.Json)
+pub struct AppUsage {
+    pub name: str
+    pub app_bundle: Option<str>
+    /// How Pinch may close it; `None` when it must not offer to.
+    pub close: Option<Close>
+    pub instance: Option<Instance>
+    pub process_count: u32
+    /// Sum over processes, Activity Monitor style: 100% is one full core.
+    pub cpu_percent: f32
+    pub memory_bytes: u64
+}
+
+/// One command and everything it started, found by watching processes.
+@derive(std.Json)
+pub struct Workload {
+    /// `w:<process group>:<start time>`; changes when the group is reused.
+    pub id: str
+    pub name: str
+    pub command: Vec<str>
+    pub cwd: str
+    pub repo: Option<str>
+    pub project: Option<str> = .None
+    pub branch: Option<str>
+    /// The agent or app it ran under, when Pinch saw that.
+    pub started_by: Option<str>
+    /// Set when it was started through Pinch.
+    pub process: Option<str>
+    pub process_count: u32
+    pub cpu_percent: f32
+    pub memory_bytes: u64
+    pub started_at_ms: u64
+}
+
+/// `pinch@main` or the working directory's last component.
+pub fn Workload.place(w: Workload) -> Option<str> {
+    let dir = w.project.clone() ?? (w.repo.clone() ?? w.cwd.clone())
+    let name = pinch.paths.last_component(dir)
+    if name.is_empty() { return .None }
+    match w.branch {
+        .Some(branch) => .Some("$name@$branch")
+        .None => .Some(name)
+    }
+}
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "snake_case")
+pub enum StrainCause { Memory, Cpu }
+
+/// The Mac is struggling: the kernel reports memory pressure, or the CPU stayed near full.
+@derive(std.Json, Copy, Eq)
+pub struct Strain { pub since_ms: u64, pub cause: StrainCause, pub critical: bool }
+
+/// A workload the user stopped, kept so agents learn why their command ended.
+@derive(std.Json)
+pub struct StoppedWorkload { pub workload: Workload, pub stopped_at_ms: u64, pub strain: Option<StrainCause> }
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "snake_case")
+pub enum NotificationStatus { Unavailable, NotDetermined, Disabled, Enabled }
+
+/// Choices made in Configuration that the engine keeps and agents read.
+@derive(std.Json, Copy, Eq)
+pub struct Settings { pub agents_wait_for_jobs: bool = false }
+
+@derive(std.Json)
+pub struct UpdateStatus {
+    pub enabled: bool = false
+    pub can_check: bool = false
+    pub automatic_checks: bool = false
+    pub available_version: Option<str> = .None
+}
+
+/// Something the engine wants a human to confirm.
+@derive(std.Json)
+pub struct Decision {
+    pub id: str
+    pub process: str
+    pub process_name: str
+    pub reason: str
+    pub created_at_ms: u64
+    /// Last observed activity; older persisted decisions may not include it.
+    pub quiet_since_ms: Option<u64> = .None
+}
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "snake_case")
+pub enum DecisionAnswer { Kill, Keep }
+
+/// The agent tool that created a folder on disk, judged by where it lives.
+@derive(std.Json, Copy, Eq, Ord)
+@std.Json(rename_all: "kebab-case")
+pub enum AgentTool { T3Code, Codex, ClaudeCode, Conductor, Cursor, Grok, Sculptor, VibeKanban }
+
+pub fn AgentTool.label(t: AgentTool) -> str {
+    match t {
+        .T3Code => "T3 Code"
+        .Codex => "Codex"
+        .ClaudeCode => "Claude Code"
+        .Conductor => "Conductor"
+        .Cursor => "Cursor"
+        .Grok => "Grok"
+        .Sculptor => "Sculptor"
+        .VibeKanban => "Vibe Kanban"
+    }
+}
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "snake_case")
+pub enum LeftoverKind { Worktree, Folder, Container }
+
+/// Something agents left on disk, and whether Pinch can safely delete it.
+@derive(std.Json)
+pub struct Leftover {
+    /// Stable across scans: the path, or the container's id.
+    pub id: str
+    pub kind: LeftoverKind
+    pub tool: Option<AgentTool>
+    /// Folder path, or the container's name.
+    pub path: str
+    pub project: Option<str>
+    pub branch: Option<str>
+    /// Space removing it would free; `None` until measured.
+    pub freeable_bytes: Option<u64>
+    pub modified_ms: Option<u64>
+    pub deletable: bool
+    /// Why it can go, or why Pinch keeps it; the first is the headline.
+    pub reasons: Vec<str>
+}
+
+@derive(std.Json)
+pub struct DiskReport {
+    /// When the last scan finished; `None` before the first one.
+    pub scanned_at_ms: Option<u64> = .None
+    pub scanning: bool = false
+    pub leftovers: Vec<Leftover> = []
+    /// Sources that could not be read, such as a stopped Docker engine.
+    pub notes: Vec<str> = []
+}
+
+@derive(std.Json, Copy, Eq)
+pub struct DiskSummary {
+    pub scanned_at_ms: Option<u64> = .None
+    pub scanning: bool = false
+    pub deletable_count: u32 = 0
+    pub deletable_bytes: u64 = 0
+}
+
+pub fn DiskReport.summary(r: DiskReport) -> DiskSummary {
+    let count: u32 = 0
+    let bytes: u64 = 0
+    for l in r.leftovers {
+        if !l.deletable { continue }
+        count += 1
+        bytes += l.freeable_bytes ?? 0
+    }
+    DiskSummary { scanned_at_ms: r.scanned_at_ms, scanning: r.scanning, deletable_count: count, deletable_bytes: bytes }
+}
+
+/// Serde's spelling of `Result<String, String>`: `{"Ok":"…"}` or `{"Err":"…"}`.
+@derive(std.Json, Eq)
+pub struct Outcome {
+    @std.Json(rename: "Ok", omit_empty) pub ok: Option<str> = .None
+    @std.Json(rename: "Err", omit_empty) pub err: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct Deletion { pub id: str, pub result: Outcome }
+
+@derive(std.Json)
+pub struct Spawn {
+    pub agent: AgentMetadata
+    pub name: str
+    pub command: Vec<str>
+    pub cwd: str
+    pub owner: Option<str>
+    /// Runs to completion instead of serving a port.
+    pub job: bool = false
+    /// The caller's environment: the engine can't rely on its own PATH. Never saved.
+    @std.Json(default: true) pub env: Map<str, str>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "snake_case", tag: "type")
+pub enum Request {
+    Hello { version: u32 }
+    /// Start unless an equivalent process is already running in this repo.
+    Ensure { @std.Json(flatten) spawn: Spawn }
+    Run { @std.Json(flatten) spawn: Spawn }
+    Snapshot
+    CheckForUpdates
+    SetAutomaticUpdateChecks { enabled: bool }
+    SetSettings { settings: Settings }
+    /// Stop by name, id, or port number.
+    Stop { name: str }
+    /// Confirmed termination of one discovered PID, never its group.
+    StopDiscovered { process: ProcessInfo }
+    TerminateApp { pid: u32, started_at_s: u64 }
+    /// SIGTERM a workload's process groups, SIGKILL after 5s.
+    StopWorkload { id: str }
+    Recognize { process: ProcessInfo }
+    Unrecognize { process: ProcessInfo }
+    Clear { name: str }
+    Restart { name: str }
+    Logs { name: str, tail: Option<u64> }
+    Answer { decision: str, answer: DecisionAnswer }
+    Disk { refresh: bool = false }
+    DeleteLeftovers { ids: Vec<str> }
+    /// Quit the engine. Managed processes keep running.
+    Shutdown
+}
+
+@derive(std.Json)
+pub struct SnapshotBody {
+    pub processes: Vec<ProcessInfo>
+    pub decisions: Vec<Decision>
+    pub system: SystemMetrics = SystemMetrics {}
+    pub notifications: NotificationStatus = NotificationStatus.Unavailable
+    pub updates: UpdateStatus = UpdateStatus {}
+    pub apps: Vec<AppUsage> = []
+    pub job_runs: Vec<JobRun> = []
+    pub settings: Settings = Settings {}
+    pub workloads: Vec<Workload> = []
+    pub strain: Option<Strain> = .None
+    pub stopped_workloads: Vec<StoppedWorkload> = []
+    pub disk: DiskSummary = DiskSummary {}
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "snake_case", tag: "type")
+pub enum Response {
+    Hello { version: u32 }
+    Ensured { process: ProcessInfo, already_running: bool }
+    Process { process: ProcessInfo }
+    Snapshot { @std.Json(flatten) body: SnapshotBody }
+    Disk { report: DiskReport }
+    LeftoversDeleted { results: Vec<Deletion> }
+    Logs { text: str }
+    Ok
+    Error { message: str }
+}

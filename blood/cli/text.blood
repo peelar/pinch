@@ -1,0 +1,71 @@
+/// How the CLI words and lines up what it prints.
+namespace pinch_cli
+
+pub fn left(text: str, width: u64) -> str {
+    let out = text.clone()
+    for _ in std.text.char_count(text)..std.num.max(width, std.text.char_count(text)) { out.push(" ") }
+    out
+}
+
+pub fn right(text: str, width: u64) -> str {
+    let have = std.text.char_count(text)
+    "${std.text.repeat(" ", if width > have { width - have } else { 0 })}$text"
+}
+
+pub fn bytes(n: u64) -> str {
+    let mb = n.to_f64() / 1048576.0
+    if mb >= 1024.0 { "${std.text.fmt_f64_fixed_ties_even(mb / 1024.0, 1)}G" } else { "${std.text.fmt_f64_fixed_ties_even(mb, 0)}M" }
+}
+
+pub fn percent(x: f32) -> str { "${std.text.fmt_f32_fixed_ties_even(x, 0)}%" }
+
+pub fn duration(ms: u64) -> str {
+    let s = ms / 1000
+    if s < 60 { "${s}s" } else if s < 3600 { "${s / 60}m" } else if s < 86400 { "${s / 3600}h${s % 3600 / 60}m" } else { "${s / 86400}d" }
+}
+
+/// Time since `ms`, or zero for a time still ahead.
+pub fn since(ms: u64) -> str needs { std.sys.Clock } { duration(minus(pinch.home.now_ms(), ms)) }
+pub fn minus(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+pub fn truncate(text: str, max: u64) -> str {
+    if std.text.char_count(text) <= max { return text.clone() }
+    let out = ""
+    let n = 0u64
+    for c in text.chars() {
+        if n + 1 >= max { break }
+        out.push_char(c)
+        n += 1
+    }
+    out.push("…")
+    out
+}
+
+pub fn describe(p: pinch.proto.ProcessInfo) -> str needs { std.sys.Clock } {
+    let ports: Vec<str> = []
+    for port in p.ports { ports.push("$port") }
+    let shown = if ports.is_empty() { "" } else { " :${std.text.join(ports, ",")}" }
+    "${p.name}$shown (pid ${p.pid ?? 0}, up ${since(p.started_at_ms)})"
+}
+
+/// `pinch@main · Claude Code`.
+pub fn workload_place(w: pinch.proto.Workload) -> str {
+    let parts: Vec<str> = []
+    if w.place() is .Some(p) { parts.push(p) }
+    if w.started_by is .Some(by) { parts.push(by.clone()) }
+    if w.process.is_some() { parts.push("via pinch") }
+    std.text.join(parts, " · ")
+}
+
+/// One line of whole-computer usage; CPU is 100% when every core is busy.
+pub fn machine_line(s: pinch.proto.SystemMetrics) -> str needs { std.sys.Clock } {
+    if s.memory_total_bytes == 0 { return "machine: no reading yet" }
+    let cpu = if s.cpu_percent is .Some(c) { percent(c) } else { "-" }
+    let line = "machine: CPU $cpu · RAM ${bytes(s.memory_available_bytes)} available of ${bytes(s.memory_total_bytes)} · swap ${bytes(s.swap_used_bytes)}"
+    if s.memory_pressure is .Some(p) {
+        line.push(match p { .Normal => " · memory pressure normal", .Warning => " · memory pressure WARNING", .Critical => " · memory pressure CRITICAL" })
+    }
+    let age = minus(pinch.home.now_ms(), s.sampled_at_ms)
+    if age > 10_000 { line.push(" (sampled ${duration(age)} ago)") }
+    line
+}

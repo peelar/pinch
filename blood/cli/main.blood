@@ -1,0 +1,319 @@
+/// `pinch`: the CLI agents use to start, find, inspect and stop dev servers and jobs such as test
+/// suites.
+namespace pinch_cli
+
+/// Exit status when a job is still running at the timeout, as `timeout(1)` uses.
+const STILL_RUNNING: u8 = 124
+
+priv fn some_text(v: Option<str>) -> Option<str> { if v is .Some(t) && !t.trim().is_empty() { .Some(t.clone()) } else { .None } }
+
+/// What was typed, else the environment variable.
+priv fn or_env(v: Option<str>, name: str) -> Option<str> needs { std.sys.Env } { if v.is_some() { v.clone() } else { std.sys.Env.var(name) } }
+
+priv fn attribute(a: Attribution) -> pinch.proto.AgentMetadata needs { std.sys.Env } fails { pinch.home.Refused } {
+    let .Some(name) = or_env(a.harness, "PINCH_HARNESS") else {
+        fail pinch.home.Refused { message: "--harness is required (or set PINCH_HARNESS); use codex, claude-code, or terminal for manual starts" }
+    }
+    let .Some(harness) = pinch.proto.Harness.parse(name) else {
+        let known: Vec<str> = []
+        for (n, _) in pinch.proto.HARNESSES { known.push(n.clone()) }
+        fail pinch.home.Refused { message: "unknown harness '$name'; use ${std.text.join(known, ", ")}" }
+    }
+    let thread = or_env(a.thread_id, "PINCH_THREAD_ID")
+    if thread.is_none() && harness == .Codex { thread = std.sys.Env.var("CODEX_THREAD_ID") }
+    pinch.proto.AgentMetadata { harness, thread_id: some_text(thread), agent_id: some_text(or_env(a.agent_id, "PINCH_AGENT_ID")) }
+}
+
+priv fn spawn_request(name: str, owner: Option<str>, a: Attribution, job: bool, command: Vec<str>) -> pinch.proto.Spawn
+    needs { std.sys.Env, std.sys.FsSys } fails { pinch.home.Refused } {
+    let agent = attribute(a)?
+    let .Some(cwd) = (try std.sys.cwd()).ok() else { fail pinch.home.Refused { message: "No such file or directory (os error 2)" } }
+    let env: Map<str, str> = Map.new()
+    for (k, v) in std.sys.Env.vars() { env.insert(k.clone(), v.clone()) }
+    pinch.proto.Spawn { agent, name: name.clone(), command: command.clone(), cwd, owner: or_env(owner, "PINCH_OWNER"), job, env }
+}
+
+/// The latest live match by name or id, else the latest match at all.
+pub fn find_process(all: Vec<pinch.proto.ProcessInfo>, target: str) -> Option<pinch.proto.ProcessInfo> {
+    let live: Option<pinch.proto.ProcessInfo> = .None
+    let any: Option<pinch.proto.ProcessInfo> = .None
+    for p in all {
+        if p.name != target && p.id != target { continue }
+        any = .Some(p.clone())
+        if p.status.is_alive() { live = .Some(p.clone()) }
+    }
+    if live.is_some() { live } else { any }
+}
+
+/// How a wait ended: the server listens or the job finished, unless `running`, when a job
+/// outlasted the timeout and waiting again is safe.
+priv struct Waited { process: pinch.proto.ProcessInfo, running: bool = false }
+
+/// Servers: until listening (60 seconds by default). Jobs: until they finish.
+priv fn wait_for(i: pinch.home.Install, target: str, timeout_s: Option<u64>) -> Waited
+    needs { std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Clock } fails { pinch.home.Refused } {
+    let .Some(first) = find_process(snapshot(i)?.processes, target) else { fail pinch.home.Refused { message: "no process named '$target'" } }
+    let p = first
+    // Follow this exact process even if another one takes the same name.
+    let id = p.id.clone()
+    let limit: Option<u64> = if timeout_s.is_some() { timeout_s } else if p.job { .None } else { .Some(60) }
+    let start = std.sys.Clock.now()
+    while true {
+        if !p.status.is_alive() {
+            if p.job { break }
+            fail pinch.home.Refused { message: "${p.name} exited before listening; see `${i.cli} logs ${p.id}`" }
+        }
+        if !p.job && !p.ports.is_empty() { break }
+        if limit is .Some(s) && (std.sys.Clock.now() - start) / 1_000_000_000 >= s {
+            if p.job { return Waited { process: p, running: true } }
+            fail pinch.home.Refused { message: "timed out waiting for '$target' to listen on a port" }
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+        let .Some(next) = find_process(snapshot(i)?.processes, id) else { fail pinch.home.Refused { message: "'$target' is no longer registered" } }
+        p = next
+    }
+    Waited { process: p }
+}
+
+/// Print how a wait ended and return the exit status: 0 for a listening server or a job that
+/// exited 0, 124 while a job is still running, else 1.
+priv fn report_wait(i: pinch.home.Install, w: Waited, json: bool) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let p = w.process.clone()
+    let took = if p.ended_at_ms is .Some(end) { " after ${duration(minus(end, p.started_at_ms))}" } else { "" }
+    let logs = "see `${i.cli} logs ${p.id} --tail 200`"
+    let code: u8 = 0
+    let message = ""
+    if w.running {
+        code = STILL_RUNNING
+        message = "still running: ${p.name} (up ${since(p.started_at_ms)}); wait again with `${i.cli} wait ${p.id}`"
+    } else if !p.job {
+        message = "ready: ${describe(p)}"
+    } else if p.status is .Exited(.Some(c)) {
+        code = if c == 0 { 0 } else { 1 }
+        message = if c == 0 { "finished: ${p.name} exit 0$took" } else { "failed: ${p.name} exit $c$took; $logs" }
+    } else {
+        code = 1
+        message = "ended: ${p.name} without an exit code (stopped, killed, or finished while Pinch restarted); $logs"
+    }
+    if json { say(std.json.encode_pretty(p)) } else if code == 0 { say(message) } else { std.sys.Stdio.eprintln(message) }
+    code
+}
+
+@derive(std.Json)
+priv struct EnsuredJson { name: str, pid: Option<u32>, port: Option<u16>, process: pinch.proto.ProcessInfo, status: str }
+
+priv fn ensure(i: pinch.home.Install, spawn: pinch.proto.Spawn, wait: bool, json: bool) -> u8
+    needs { std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { pinch.home.Refused } {
+    let .Ensured { process: first, already_running } = call(i, .Ensure(spawn.clone()))? else { return unexpected()? }
+    let p = first
+    if wait && p.job {
+        if !json { say("${if already_running { "already running, waiting for it" } else { "started, waiting for it to finish" }}: ${describe(p)}") }
+        return report_wait(i, wait_for(i, p.id, .None)?, json)
+    }
+    if wait { p = wait_for(i, p.id, .None)?.process }
+    if json {
+        let port: Option<u16> = if p.ports.is_empty() { .None } else { .Some(p.ports[0]) }
+        say(std.json.encode_pretty(EnsuredJson { name: p.name.clone(), pid: p.pid, port, status: if already_running { "already_running" } else { "started" }, process: p }))
+        return 0
+    }
+    let verb = if !already_running { "started" } else if p.job { "already running — wait for it instead of starting another" } else { "already running — one is enough" }
+    say("$verb: ${describe(p)}")
+    if p.job {
+        say("  logs: ${i.cli} logs ${p.id}   ·   wait for it to finish: ${i.cli} wait ${p.id}")
+    } else if !already_running && p.ports.is_empty() {
+        say("  logs: ${i.cli} logs ${p.name}   ·   wait for port: ${i.cli} wait ${p.name}")
+    }
+    0
+}
+
+/// Managed processes are listed per agent, checkout and branch.
+@derive(Eq, Ord)
+priv struct Group { agent: Option<pinch.proto.AgentMetadata>, workspace: str, branch: Option<str> }
+
+priv fn group_label(g: Group) -> str {
+    let parts: Vec<str> = [if g.agent is .Some(a) { a.harness.label() } else { "Unattributed" }, g.workspace.clone()]
+    if g.branch is .Some(b) { parts.push(b.clone()) }
+    if g.agent is .Some(a) {
+        if a.thread_id is .Some(t) { parts.push("thread $t") }
+        if a.agent_id is .Some(id) { parts.push("agent $id") }
+    }
+    std.text.join(parts, " · ")
+}
+
+priv fn ps(i: pinch.home.Install, json: bool)
+    needs { std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { pinch.home.Refused } {
+    let snap = snapshot(i)?
+    if json { say(std.json.encode_pretty(snap.processes)); return }
+    say("${machine_line(snap.system)}\n")
+    let managed: Vec<(Group, pinch.proto.ProcessInfo)> = []
+    let found: Vec<pinch.proto.ProcessInfo> = []
+    for p in snap.processes {
+        if p.origin == .Unmanaged { found.push(p.clone()); continue }
+        managed.push((Group { agent: p.agent.clone(), workspace: p.repo.clone() ?? p.cwd.clone(), branch: p.branch.clone() }, p.clone()))
+    }
+    managed.sort_by() { a, b => a.0.cmp(b.0) }
+    if !managed.is_empty() { say("REGISTERED THROUGH PINCH") }
+    for n in 0..managed.len() {
+        if n == 0 || managed[n].0 != managed[n - 1].0 {
+            say("  ${group_label(managed[n].0)}")
+            say_header()
+        }
+        say_process(managed[n].1)
+    }
+    if !found.is_empty() {
+        say("DISCOVERED (READ ONLY)")
+        say_header()
+    }
+    for p in found { say_process(p) }
+    if snap.processes.is_empty() { say("no processes") }
+}
+
+priv fn say_header() needs { std.sys.Stdio } {
+    say("${left("NAME", 18)} ${left("ID", 11)} ${left("PORT", 8)} ${left("STATUS", 8)} ${right("CPU", 5)} ${right("MEM", 8)} ${right("UP", 7)}  WHERE")
+}
+
+priv fn say_process(p: pinch.proto.ProcessInfo) needs { std.sys.Clock, std.sys.Stdio } {
+    let foreign = p.origin == .Unmanaged
+    let status = if foreign { if p.recognized { "recognized" } else { "foreign" } } else {
+        match p.status { .Running => "running", .Stale => "stale", .Exited(.Some(c)) => "exit $c", .Exited(.None) => "stopped" }
+    }
+    let cpu = if p.metrics is .Some(m) { percent(m.cpu_percent) } else { "-" }
+    let mem = if p.metrics is .Some(m) { bytes(m.memory_bytes) } else { "-" }
+    let port = if !p.ports.is_empty() { ":${p.ports[0]}" } else if p.job { "job" } else { "-" }
+    let place = pinch.paths.file_name(p.repo.clone() ?? "")
+    if p.branch is .Some(b) { place.push("@$b") }
+    let up = if p.status.is_alive() { since(p.started_at_ms) } else { "-" }
+    let id = if foreign { "-" } else { p.id.clone() }
+    say("${left(p.name, 18)} ${left(id, 11)} ${left(port, 8)} ${left(status, 8)} ${right(cpu, 5)} ${right(mem, 8)} ${right(up, 7)}  $place")
+    if !foreign { return }
+    say("  PID ${p.pid ?? 0} · ${p.executable.clone() ?? "executable unknown"}")
+    say("  cwd: ${if p.cwd.is_empty() { "unknown" } else { p.cwd.clone() }}")
+    if p.launcher_app is .Some(app) { say("  via: $app") }
+    say("  command: ${std.text.join(p.command, " ")}")
+}
+
+priv fn logs(i: pinch.home.Install, name: str, tail: u64, follow: bool, grep: str)
+    needs { std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { pinch.home.Refused } {
+    let .Logs(text) = call(i, .Logs { name: name.clone(), tail: .Some(tail) })? else { return unexpected()? }
+    for line in text.lines() { if line.contains(grep) { say(line) } }
+    if !follow { return }
+    let path: Option<str> = if find_process(snapshot(i)?.processes, name) is .Some(p) { p.log_path.clone() } else { .None }
+    let .Some(log) = path else { fail pinch.home.Refused { message: "process has no log file" } }
+    try { follow_file(log, grep)? } catch { e => fail io("", e) }
+}
+
+priv fn follow_file(path: str, grep: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let at = std.sys.Fs.size(fd)?
+    let pending = std.bytes.Bytes.new()
+    while true {
+        std.sys.Clock.sleep(std.time.millis(300))
+        let len = std.sys.Fs.size(fd)?
+        // Truncated.
+        if len < at { at = 0 }
+        if len == at { continue }
+        at += std.sys.Fs.read_at(fd, at, len - at, mut pending)?
+        let all = pending.view_of()
+        let done = 0u64
+        for n in 0..all.len() {
+            if all[n] != '\n' { continue }
+            let line = std.text.from_utf8_lossy(all[done..n])
+            done = n + 1
+            if line.contains(grep) { say(line) }
+        }
+        pending = std.bytes.Bytes.from_vec(all[done..].to_vec())
+    }
+}
+
+priv fn quit(i: pinch.home.Install) needs { std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { pinch.home.Refused } {
+    if (try request(i, .Shutdown)).is_err() { say("engine was not running"); return }
+    for _ in 0..250 {
+        if !pinch.home.exists(i.socket()) {
+            say("engine stopped (managed processes are still running)")
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail pinch.home.Refused { message: "engine did not finish shutting down; installation was not changed" }
+}
+
+priv fn run(i: pinch.home.Install, a: Args) -> u8 needs { std.sys.Host, std.sys.FsSys } fails { pinch.home.Refused } {
+    let json = a.json
+    if !(a.action is .Setup(_) | .Guide) { first_run(i, json) }
+    match a.action {
+        .Ensure { name, owner, attribution, job, wait, command } =>
+            return ensure(i, spawn_request(name, owner, attribution, job, command)?, wait, json)?
+        .Run { name, owner, attribution, job, command } => {
+            let .Process(p) = call(i, .Run(spawn_request(name, owner, attribution, job, command)?))? else { return unexpected()? }
+            if json { say(std.json.encode_pretty(p)) } else { say("started: ${describe(p)}") }
+        }
+        .Ps => ps(i, json)?
+        .Load => load(i, json)?
+        .Logs { name, tail, follow, grep } => logs(i, name, tail, follow, grep.clone() ?? "")?
+        .Stop(name) => {
+            let .Process(p) = call(i, .Stop(name.clone()))? else { return unexpected()? }
+            if json { say(std.json.encode_pretty(p)) } else { say("stopped: ${p.name}") }
+        }
+        .Restart(name) => {
+            let .Process(p) = call(i, .Restart(name.clone()))? else { return unexpected()? }
+            if json { say(std.json.encode_pretty(p)) } else { say("restarted: ${describe(p)}") }
+        }
+        .Wait { name, timeout_secs } => return report_wait(i, wait_for(i, name, timeout_secs)?, json)
+        .Inbox => {
+            let decisions = snapshot(i)?.decisions
+            if json { say(std.json.encode_pretty(decisions)); return 0 }
+            if decisions.is_empty() { say("All quiet. Nothing needs your attention.") }
+            for d in decisions {
+                say("${d.id}  ${d.reason}")
+                say("    ${i.cli} answer ${d.id} kill|keep")
+            }
+        }
+        .Answer { decision, answer } => {
+            let _ = call(i, .Answer { decision: decision.clone(), answer: if answer == "kill" { .Kill } else { .Keep } })?
+            say("done")
+        }
+        .Disk(.Show { refresh, all }) => disk(i, refresh, all, json)?
+        .Disk(.Delete { ids, all }) => delete(i, ids, all, json)?
+        .Guide => { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(GUIDE).view_of()) }
+        .Quit => quit(i)?
+        .Setup(yes) => setup(i, yes)?
+    }
+    0
+}
+
+/// What the parser cannot express: a command must follow `--`, an answer is one of two words, and
+/// a delete needs a target.
+priv fn check(a: Args, words: Vec<str>) fails { cli.Usage } {
+    match a.action {
+        .Ensure { command, .. } | .Run { command, .. } => {
+            let dashes = false
+            for w in words { if w == "--" { dashes = true } }
+            if !dashes || command.is_empty() { fail cli.refuse("error: put the command after `--`, as in `-- pnpm dev`\n") }
+        }
+        .Answer { answer, .. } => {
+            if answer != "kill" && answer != "keep" { fail cli.refuse("error: invalid value '$answer' for '<ANSWER>'\n  [possible values: kill, keep]\n") }
+        }
+        .Disk(.Delete { ids, all }) => {
+            if ids.is_empty() && !all { fail cli.refuse("error: name what to delete, or pass --all\n") }
+        }
+        _ => {}
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let words = std.os.args()
+        try {
+            let a = cli.parse<Args>(words)?
+            check(a, words)?
+            let i = pinch.home.install()?
+            try { run(i, a)? } catch {
+                pinch.home.Refused { message } => { std.sys.Stdio.eprintln("${i.cli}: $message"); 1u8 }
+            }
+        } catch {
+            pinch.home.Refused { message } => { std.sys.Stdio.eprintln("pinch: $message"); 1u8 }
+            u => cli.report(u)
+        }
+    }
+}

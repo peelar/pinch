@@ -1,0 +1,501 @@
+/// What a disk scan reads: helper programs with a deadline, folder sizes, the state of git
+/// worktrees, what the agent apps say about their threads, and Docker's containers. Nothing here
+/// changes anything except `remove_worktree` and `remove_container`.
+namespace pinchd.disk
+
+// ---- helper programs -------------------------------------------------------
+
+/// Output of a successful run, or its error output as the failure.
+priv fn output(program: str, args: Vec<str>, env: Vec<str>, seconds: u64) -> str needs { std.sys.Process } fails { pinch.home.Refused } {
+    let out = run(program, args, env, seconds)?
+    if out.status is .Code(0) { return std.text.from_utf8_lossy(out.stdout[..]) }
+    let why = std.text.from_utf8_lossy(out.stderr[..]).trim()
+    if !why.is_empty() { return pinchd.registry.refuse(why)? }
+    let status = match out.status { .Code(c) => "exit status: $c", .Signal(n) => "signal: $n", .Unknown => "an unknown status" }
+    pinchd.registry.refuse("exited with $status")?
+}
+
+priv fn run(program: str, args: Vec<str>, env: Vec<str>, seconds: u64) -> std.sys.BytesOutput needs { std.sys.Process } fails { pinch.home.Refused } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(env.clone())
+    cmd.timeout_ns = seconds * 1_000_000_000
+    let out = try { std.sys.run_bytes(cmd, 256 << 20)? } catch {
+        std.sys.IoError { kind, path } => return pinchd.registry.refuse("can't run $program: ${pinch.home.io_text(std.sys.IoError { kind, path })}")?
+    }
+    if out.timed_out { return pinchd.registry.refuse("$program took longer than ${seconds}s")? }
+    // Judging a folder on part of the evidence could delete work.
+    if out.truncated { return pinchd.registry.refuse("$program printed too much to check")? }
+    out
+}
+
+// ---- sizes -----------------------------------------------------------------
+
+@derive(std.Json, Copy, Eq)
+pub struct Usage {
+    pub freeable_bytes: u64 = 0
+    /// Newest modification time of anything inside, in milliseconds.
+    pub newest_ms: Option<u64> = .None
+}
+
+priv struct Shared { seen: u64, links: u64, bytes: u64 }
+
+const DIRECTORY: u16 = 0x4000
+const KIND: u16 = 0xf000
+
+/// How much space removing a folder would free. Package managers such as pnpm hard-link one file
+/// into many checkouts, and deleting a checkout then only drops a link, so a file counts only when
+/// all of its links are inside the folder.
+pub fn measure(root: str) -> Usage needs { std.sys.Fs, std.os.Libc } {
+    let usage = Usage {}
+    let .Some(top) = (try std.os.lstat(root)).ok() else { return usage }
+    let device = std.sys.stat_dev(top)
+    note(mut usage, top)
+    usage.freeable_bytes += std.sys.stat_blocks(top).to_u64() * 512
+    let shared: Map<u64, Shared> = Map.new()
+    let stack: Vec<str> = [root.clone()]
+    while (try stack.pop()).ok() is .Some(dir) {
+        let .Some(entries) = (try std.sys.Fs.list(dir)).ok() else { continue }
+        for entry in entries {
+            let path = "$dir/${entry.name}"
+            let .Some(st) = (try std.os.lstat(path)).ok() else { continue }
+            // Another volume mounted inside is not freed with this folder.
+            if std.sys.stat_dev(st) != device { continue }
+            note(mut usage, st)
+            let bytes = std.sys.stat_blocks(st).to_u64() * 512
+            let links = std.sys.stat_nlink(st)
+            if std.sys.stat_mode(st) & KIND == DIRECTORY {
+                usage.freeable_bytes += bytes
+                stack.push(path)
+            } else if links <= 1 {
+                usage.freeable_bytes += bytes
+            } else {
+                let i = shared.ensure(std.sys.stat_ino(st), Shared { seen: 0, links, bytes })
+                shared.with_value_mut(i) { mut s => s.seen += 1 }
+            }
+        }
+    }
+    for s in shared.values_view() { if s.seen >= s.links { usage.freeable_bytes += s.bytes } }
+    usage
+}
+
+priv fn note(mut usage: Usage, st: std.sys.CStat) {
+    let seconds = std.sys.stat_mtime(st).sec
+    let ms = if seconds > 0 { seconds.to_u64() * 1000 } else { 0 }
+    usage.newest_ms = .Some(std.num.max(usage.newest_ms ?? 0, ms))
+}
+
+/// A path's own modification time, or zero. A symlink is not followed.
+priv fn own_mtime_ms(path: str) -> u64 needs { std.sys.Fs } { stamp((try std.sys.Fs.lstat(path)).ok()) ?? 0 }
+priv fn mtime_ms(path: str) -> Option<u64> needs { std.sys.Fs } { stamp((try std.sys.Fs.stat(path)).ok()) }
+priv fn stamp(st: Option<std.sys.Stat>) -> Option<u64> {
+    let .Some(s) = st else { return .None }
+    .Some(if s.modified.ns > 0 { (s.modified.ns / 1_000_000).to_u64() } else { 0 })
+}
+
+/// The folders directly in `dir`, by path. Symlinks to folders do not count.
+priv fn children(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Some(entries) = (try std.sys.Fs.list(dir)).ok() else { return out }
+    for e in entries { if e.kind is .Dir { out.push("$dir/${e.name}") } }
+    out.sort()
+    out
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind is .Dir }
+
+// ---- git -------------------------------------------------------------------
+
+/// Ignored entries that tools recreate on their own. Anything else git ignores, such as
+/// `.env.local` or a local database, may be the only copy, and removing the worktree would delete
+/// it without asking.
+const REBUILDABLE: [str; 47] = [
+    "node_modules", ".pnpm-store", "target", "dist", "build", "out", ".next", ".nuxt", ".output", ".svelte-kit", ".astro"
+    ".turbo", ".vercel", ".cache", ".parcel-cache", ".eslintcache", ".angular", ".expo", ".gradle", ".dart_tool", "coverage"
+    "storybook-static", "playwright-report", "test-results", "blob-report", "__pycache__", ".pytest_cache", ".mypy_cache"
+    ".ruff_cache", ".tox", ".nox", ".venv", "venv", "DerivedData", "Pods", ".build", ".zig-cache", "zig-out", ".DS_Store"
+    "next-env.d.ts", ".contentlayer", ".docusaurus", ".wrangler", ".react-router", ".vite", ".terraform", ".husky/_"
+]
+
+priv fn rebuildable(entry: str) -> bool {
+    let end = entry.len()
+    while end > 0 && entry.byte(end - 1) == '/' { end -= 1 }
+    let path = entry[..end].clone()
+    let name = pinch.paths.file_name(path)
+    // Husky writes its hook scripts into `.husky/_` on install.
+    if path.ends_with("/.husky/_") { return true }
+    for known in REBUILDABLE { if name == known || (known == ".husky/_" && path == known) { return true } }
+    name.ends_with(".tsbuildinfo") || name.ends_with(".log") || name.ends_with(".pyc")
+}
+
+pub struct GitFacts {
+    /// Its repository still lists it. When not, its work cannot be checked.
+    pub registered: bool = false
+    pub project: Option<str> = .None
+    pub branch: Option<str> = .None
+    /// Modified, staged, or untracked files.
+    pub changes: u64 = 0
+    /// HEAD is detached at commits no branch, tag, or remote contains.
+    pub detached_unsaved: bool = false
+    /// Commits on the branch that no remote has.
+    pub local_commits: u64 = 0
+    /// Merging the branch into the default branch would change nothing, as after a squash merge.
+    pub merged: bool = false
+    pub unrebuildable: Vec<str> = []
+    pub activity_ms: Option<u64> = .None
+    /// Git took a lock on it, as Claude Code does while an agent works there.
+    pub locked: bool = false
+}
+
+/// `--no-optional-locks` keeps `git status` from rewriting the index.
+priv fn git(dir: str, args: Vec<str>, env: Vec<str>, seconds: u64) -> str needs { std.sys.Process } fails { pinch.home.Refused } {
+    let all: Vec<str> = ["--no-optional-locks", "-C", dir.clone()]
+    for a in args { all.push(a.clone()) }
+    output("/usr/bin/git", all, env, seconds)?
+}
+
+/// The private git directory of a linked worktree, from its `.git` file. A main checkout, or a
+/// folder that is not a checkout, has none.
+pub fn worktree_git_dir(worktree: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(text) = pinch.home.read("$worktree/.git") else { return .None }
+    let line = text.trim()
+    if !line.starts_with("gitdir:") { return .None }
+    let dir = line[7..].trim()
+    .Some(if dir.starts_with("/") { dir } else { "$worktree/$dir" })
+}
+
+/// When the last entry of a reflog was written. `git gc` rewrites every worktree's reflog, so the
+/// file's own time says nothing.
+priv fn last_reflog_ms(text: str) -> Option<u64> {
+    let last = ""
+    for line in text.lines() { if !line.trim().is_empty() { last = line.clone() } }
+    let who = last[..(try last.find("\t")).ok() ?? last.len()].clone()
+    let fields = std.text.split(who, " ")
+    if fields.len() < 3 { return .None }
+    let .Some(seconds) = (try std.text.parse_u64(fields[fields.len() - 2])).ok() else { return .None }
+    .Some(seconds * 1000)
+}
+
+const STATUS: [str; 4] = ["status", "--porcelain=v1", "-z", "--untracked-files=normal"]
+
+pub fn inspect_git(worktree: str, env: Vec<str>) -> GitFacts needs { std.sys.Fs, std.sys.Process } fails { pinch.home.Refused } {
+    let .Some(dir) = worktree_git_dir(worktree) else { return pinchd.registry.refuse("not a linked git worktree")? }
+    let f = GitFacts { registered: is_dir(dir), project: pinch.home.project_root(worktree) }
+    if !f.registered { return f }
+    f.locked = pinch.home.exists("$dir/locked")
+    let reflog: Option<u64> = if pinch.home.read("$dir/logs/HEAD") is .Some(text) { last_reflog_ms(text) } else { .None }
+    for ms in [mtime_ms("$dir/HEAD"), mtime_ms("$dir/index"), reflog] {
+        if ms is .Some(at) { f.activity_ms = .Some(std.num.max(f.activity_ms ?? 0, at)) }
+    }
+    for e in std.text.split(git(worktree, STATUS.to_vec(), env, 60)?, "\0") { if e.len() > 3 { f.changes += 1 } }
+    let branch = (try git(worktree, ["symbolic-ref", "-q", "--short", "HEAD"], env, 60)).ok()
+    if branch is .Some(b) && !b.trim().is_empty() { f.branch = .Some(b.trim()) }
+    if f.branch.is_none() {
+        let containing = git(worktree, ["for-each-ref", "--count=1", "--contains", "HEAD", "refs/heads", "refs/remotes", "refs/tags"], env, 60)?
+        f.detached_unsaved = containing.trim().is_empty()
+    }
+    let count = git(worktree, ["rev-list", "--count", "HEAD", "--not", "--remotes"], env, 60)?
+    let .Some(n) = (try std.text.parse_u64(count.trim())).ok() else { return pinchd.registry.refuse("rev-list count")? }
+    f.local_commits = n
+    if n > 0 { f.merged = (try merged_into_default(worktree, env)).ok() ?? false }
+    f
+}
+
+/// Ignored files that tools do not recreate. Listing them walks the whole checkout, so callers ask
+/// only when nothing else keeps it.
+priv fn unrebuildable_ignored(worktree: str, env: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { pinch.home.Refused } {
+    let args = STATUS.to_vec()
+    args.push("--ignored=traditional")
+    let out: Vec<str> = []
+    for e in std.text.split(git(worktree, args, env, 60)?, "\0") {
+        if e.starts_with("!! ") && !rebuildable(e[3..].clone()) { out.push(e[3..].clone()) }
+    }
+    out
+}
+
+/// Whether the default branch already has everything HEAD changes: merging HEAD in would leave its
+/// tree as it is. This also recognizes squash and rebase merges.
+priv fn merged_into_default(worktree: str, env: Vec<str>) -> bool needs { std.sys.Process } fails { pinch.home.Refused } {
+    for known in ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"] {
+        let base = known.clone()
+        if (try git(worktree, ["rev-parse", "--verify", "-q", base.clone()], env, 60)).is_err() { continue }
+        let tree = git(worktree, ["rev-parse", "$base^{tree}"], env, 60)?
+        let merged = git(worktree, ["merge-tree", "--write-tree", "--no-messages", base.clone(), "HEAD"], env, 60)?.lines()
+        return !merged.is_empty() && merged[0] == tree.trim()
+    }
+    false
+}
+
+/// Remove a worktree; its branch stays. Unlinking a checkout full of dependencies takes seconds to
+/// minutes, so move it to `staged`, let git forget it, and return true: the caller then deletes
+/// `staged`. Git skips its own checks for a folder that is already gone, apart from the lock, so
+/// they are made here. Where the move can't work, git removes the folder itself: false.
+pub fn remove_worktree(project: str, worktree: str, staged: str, env: Vec<str>) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { pinch.home.Refused } {
+    let forget: Vec<str> = ["worktree", "remove", worktree.clone()]
+    // Stopping git halfway would leave a half-deleted checkout, so give it all the time it needs.
+    // Git refuses submodules, whose commits may exist nowhere else.
+    if has_submodules(worktree, env)? { let _ = git(project, forget, env, 3600)?; return false }
+    if !git(worktree, ["status", "--porcelain=v1", "--untracked-files=normal"], env, 60)?.is_empty() {
+        return pinchd.registry.refuse("It has uncommitted changes")?
+    }
+    // Fails when `staged` is on another volume.
+    if (try std.sys.Fs.rename(worktree, staged)).is_err() { let _ = git(project, forget, env, 3600)?; return false }
+    try { let _ = git(project, forget, env, 3600)?; true } catch {
+        pinch.home.Refused { message } => {
+            if (try std.sys.Fs.rename(staged, worktree)).is_err() { return pinchd.registry.refuse("$message; it is now at $staged")? }
+            pinchd.registry.refuse(message)?
+        }
+    }
+}
+
+priv fn has_submodules(worktree: str, env: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } fails { pinch.home.Refused } {
+    if worktree_git_dir(worktree) is .Some(dir) && is_dir("$dir/modules") { return true }
+    // Mode 160000 marks a commit of another repository.
+    for e in std.text.split(git(worktree, ["ls-files", "--stage", "-z"], env, 60)?, "\0") { if e.starts_with("160000 ") { return true } }
+    false
+}
+
+// ---- agent threads ---------------------------------------------------------
+
+/// Ordered from most to least alive; a folder shared by several threads takes the most alive one.
+@derive(Copy, Eq, Ord)
+pub enum ThreadState {
+    /// The user is still working in it.
+    Open
+    Pinned
+    /// The app gives no signal either way (Codex threads that are not archived).
+    Quiet
+    Settled
+    Archived
+    Deleted
+}
+
+pub struct ThreadRecord { pub path: str, pub state: ThreadState }
+
+/// What an app's database said. Its schema can change without notice, so a failed read is unknown
+/// and keeps everything, rather than looking like "no thread".
+pub enum ThreadSource { Absent, Unreadable(str), Read(Vec<ThreadRecord>) }
+
+@derive(Eq)
+pub enum ThreadFact { NoThread, Unknown, Known(ThreadState) }
+
+pub struct Threads {
+    pub t3: ThreadSource = .Absent
+    pub codex: ThreadSource = .Absent
+    /// Repositories T3 has open, where Claude Code may keep worktrees of its own.
+    pub projects: Vec<str> = []
+}
+
+pub fn Threads.fact(t: Threads, tool: Option<pinch.proto.AgentTool>, folder: str) -> ThreadFact {
+    let source: ThreadSource = match tool {
+        .Some(.T3Code) => t.t3.clone()
+        .Some(.Codex) => t.codex.clone()
+        _ => return .NoThread
+    }
+    match source {
+        .Absent => .NoThread
+        .Unreadable(_) => .Unknown
+        .Read(records) => {
+            let best: Option<ThreadState> = .None
+            for r in records {
+                if !pinch.paths.is_within(r.path, folder) { continue }
+                if best is .Some(b) && b.cmp(r.state) != .Greater { continue }
+                best = .Some(r.state)
+            }
+            if best is .Some(b) { .Known(b) } else { .NoThread }
+        }
+    }
+}
+
+/// Every folder some thread ran in, including ones deleted since.
+priv fn thread_paths(t: Threads) -> Vec<str> {
+    let out: Vec<str> = []
+    for source in [t.t3.clone(), t.codex.clone()] {
+        if source is .Read(records) { for r in records { out.push(r.path.clone()) } }
+    }
+    out
+}
+
+/// Rows of a read-only query against another app's database, as JSON.
+priv fn query(db: str, sql: str, env: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { pinch.home.Refused } {
+    let text = try { output("/usr/bin/sqlite3", ["-readonly", "-json", db.clone(), sql.clone()], env, 15)? } catch {
+        pinch.home.Refused { message } => {
+            // A read-only connection cannot create the shared-memory file a WAL database needs once
+            // its app has closed it. Without a `-wal` file there are no pending writes, so reading
+            // the file as immutable sees exactly what is committed.
+            if pinch.home.exists("$db-wal") { return pinchd.registry.refuse(message)? }
+            output("/usr/bin/sqlite3", ["-readonly", "-json", immutable_uri(db), sql.clone()], env, 15)?
+        }
+    }
+    if text.trim().is_empty() { "[]" } else { text }
+}
+
+priv fn immutable_uri(db: str) -> str {
+    let uri = "file:"
+    for i in 0..db.len() {
+        let b = db.byte(i)
+        if b == '%' || b == '?' || b == '#' || b == ' ' || b >= 0x80 {
+            uri.push("%")
+            uri.push(std.text.fmt_hex_u64_upper(b.to_u64(), 2))
+        } else { uri.push_byte(b) }
+    }
+    "$uri?immutable=1"
+}
+
+@derive(std.Json)
+priv struct T3Row {
+    path: str
+    settled: Option<str> = .None
+    unsettled: Option<str> = .None
+    archived: Option<str> = .None
+    deleted: Option<str> = .None
+    pinned: Option<str> = .None
+}
+@derive(std.Json)
+priv struct ProjectRow { workspace_root: str }
+@derive(std.Json)
+priv struct CodexRow { cwd: str, archived: Option<i64> = .None, is_pinned: Option<i64> = .None }
+
+priv fn t3_state(row: T3Row) -> ThreadState {
+    if row.deleted.is_some() { return .Deleted }
+    if row.archived.is_some() { return .Archived }
+    if row.pinned.is_some() { return .Pinned }
+    let .Some(settled) = row.settled else { return .Open }
+    // Both are ISO 8601 timestamps, so they compare as text. Reopening a settled thread records
+    // `unsettledAt` after `settledAt`.
+    if row.unsettled is .Some(again) && std.text.cmp(again, settled) != .Less { return .Open }
+    .Settled
+}
+
+const T3_THREADS: str = "select json_extract(payload_json, '$$.worktreePath') as path, json_extract(payload_json, '$$.settledAt') as settled, json_extract(payload_json, '$$.unsettledAt') as unsettled, json_extract(payload_json, '$$.archivedAt') as archived, coalesce(json_extract(payload_json, '$$.deletedAt'), deleted_at) as deleted, json_extract(payload_json, '$$.pinnedAt') as pinned from orchestration_v2_projection_threads where path is not null"
+
+priv fn read_t3(db: str, env: Vec<str>) -> ThreadSource needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let records: Vec<ThreadRecord> = []
+        for row in std.json.decode<Vec<T3Row>>(query(db, T3_THREADS, env)?)? {
+            records.push(ThreadRecord { path: row.path.clone(), state: t3_state(row) })
+        }
+        .Read(records)
+    } catch {
+        pinch.home.Refused { message } => .Unreadable("reading T3 Code threads: $message")
+        std.json.Bad { .. } => .Unreadable("unexpected T3 Code thread")
+    }
+}
+
+priv fn read_t3_projects(db: str, env: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<str> = []
+    let rows = try { std.json.decode<Vec<ProjectRow>>(query(db, "select workspace_root from projection_projects where deleted_at is null", env)?)? } catch { _ => return out }
+    for row in rows { out.push(row.workspace_root.clone()) }
+    out
+}
+
+/// Codex versions its database file name (`state_5.sqlite`); use the newest.
+priv fn codex_db(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let best: Option<u64> = .None
+    let .Some(entries) = (try std.sys.Fs.list(dir)).ok() else { return .None }
+    for e in entries {
+        if !e.name.starts_with("state_") || !e.name.ends_with(".sqlite") || e.name.len() < 14 { continue }
+        let .Some(n) = (try std.text.parse_u64(e.name[6..e.name.len() - 7])).ok() else { continue }
+        best = .Some(std.num.max(best ?? 0, n))
+    }
+    if best is .Some(n) { .Some("$dir/state_$n.sqlite") } else { .None }
+}
+
+priv fn read_codex(db: str, env: Vec<str>) -> ThreadSource needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let records: Vec<ThreadRecord> = []
+        for row in std.json.decode<Vec<CodexRow>>(query(db, "select cwd, archived, is_pinned from threads", env)?)? {
+            let state: ThreadState = if (row.is_pinned ?? 0) != 0 { .Pinned } else if (row.archived ?? 0) != 0 { .Archived } else { .Quiet }
+            records.push(ThreadRecord { path: row.cwd.clone(), state })
+        }
+        .Read(records)
+    } catch {
+        pinch.home.Refused { message } => .Unreadable("reading Codex threads: $message")
+        std.json.Bad { .. } => .Unreadable("unexpected Codex thread")
+    }
+}
+
+pub fn load_threads(home: str, env: Vec<str>) -> Threads needs { std.sys.Fs, std.sys.Process } {
+    let t = Threads {}
+    let t3 = "$home/.t3/userdata/statev2.sqlite"
+    if pinch.home.exists(t3) {
+        t.t3 = read_t3(t3, env)
+        if t.t3 is .Read(_) { t.projects = read_t3_projects(t3, env) }
+    }
+    if codex_db("$home/.codex") is .Some(db) { t.codex = read_codex(db, env) }
+    t
+}
+
+// ---- Docker ----------------------------------------------------------------
+
+/// A Compose container. Compose records the folder it was started from in a label, which is what
+/// ties it to an agent.
+pub struct Container { pub id: str, pub name: str, pub running: bool, pub working_dir: str, pub writable_bytes: u64 }
+
+@derive(std.Json)
+priv struct DockerRow {
+    @std.Json(rename: "ID") id: str
+    @std.Json(rename: "Names") names: str
+    @std.Json(rename: "State") state: str
+    @std.Json(rename: "Labels") labels: str
+    @std.Json(rename: "Size") size: str = ""
+}
+
+/// The engine runs with a bare PATH, so look where installers put the CLI.
+priv fn docker_cli(home: str) -> Option<str> needs { std.sys.Fs } {
+    for p in ["/usr/local/bin/docker", "/opt/homebrew/bin/docker", "$home/.orbstack/bin/docker", "$home/.docker/bin/docker", "/Applications/Docker.app/Contents/Resources/bin/docker"] {
+        if pinch.home.exists(p) { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Compose containers on this Mac; none when Docker is not installed or not running, and Docker is
+/// never started. It walks every container's files for sizes, so ask only when they are shown.
+pub fn containers(home: str, sizes: bool, env: Vec<str>) -> Vec<Container> needs { std.sys.Fs, std.sys.Process } fails { pinch.home.Refused } {
+    let found: Vec<Container> = []
+    let .Some(docker) = docker_cli(home) else { return found }
+    let args: Vec<str> = ["ps", "--all", "--format", "{{json .}}"]
+    if sizes { args.push("--size") }
+    let out = run(docker, args, env, 30)?
+    if !(out.status is .Code(0)) { return found }
+    for line in std.text.from_utf8_lossy(out.stdout[..]).lines() {
+        if line.trim().is_empty() { continue }
+        let .Some(row) = (try std.json.decode<DockerRow>(line)).ok() else { return pinchd.registry.refuse("unexpected docker ps output")? }
+        let .Some(dir) = label(row.labels, "com.docker.compose.project.working_dir") else { continue }
+        found.push(Container {
+            id: row.id.clone(), name: row.names.clone(), working_dir: dir
+            running: row.state != "exited" && row.state != "created" && row.state != "dead"
+            writable_bytes: parse_size(std.text.split(row.size, " ")[0])
+        })
+    }
+    found
+}
+
+/// Remove a stopped container. Docker refuses a running one without `-f`, which is never passed.
+/// Its volumes stay.
+priv fn remove_container(home: str, id: str, env: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { pinch.home.Refused } {
+    let .Some(docker) = docker_cli(home) else { return pinchd.registry.refuse("Docker is not installed")? }
+    let _ = output(docker, ["rm", id.clone()], env, 30)?
+}
+
+/// `docker ps` prints labels as `key=value,key=value`.
+priv fn label(labels: str, key: str) -> Option<str> {
+    for pair in std.text.split(labels, ",") {
+        if pair.starts_with("$key=") {
+            let value = pair[key.len() + 1..].clone()
+            return if value.is_empty() { .None } else { .Some(value) }
+        }
+    }
+    .None
+}
+
+/// `12.3MB`, `0B`, `1.5kB`: Docker's decimal units.
+priv fn parse_size(text: str) -> u64 {
+    let end: u64 = 0
+    while end < text.len() && (std.text.is_ascii_digit(text.byte(end)) || text.byte(end) == '.') { end += 1 }
+    let .Some(number) = (try std.num.parse_f64(text[..end])).ok() else { return 0 }
+    let unit = text[end..].clone()
+    let scale = if unit == "kB" || unit == "KB" { 1e3 } else if unit == "MB" { 1e6 } else if unit == "GB" { 1e9 } else if unit == "TB" { 1e12 } else { 1.0 }
+    (number * scale).to_u64()
+}

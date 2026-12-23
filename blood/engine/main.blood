@@ -1,0 +1,91 @@
+/// Pinch's engine: watches processes, keeps the registry, and answers the window and the CLI.
+namespace pinchd
+
+const WORKERS: u64 = 12
+
+priv fn already_running(socket: str) -> bool needs { std.sys.Unix, std.sys.Fs } {
+    let hello = "{\"type\":\"hello\",\"version\":${pinch.proto.PROTOCOL_VERSION}}\n"
+    try {
+        let fd = std.sys.Unix.connect(socket)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(hello).view_of())?
+        let reply = std.bytes.Bytes.new()
+        std.sys.Fs.read_some(fd, mut reply)? > 0
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn start(headless: bool) needs { std.sys.Host, pinchd.mac.Kernel, std.tasks.Tasks, std.os.KqueueSys, std.os.Libc, pinchd.desktop.Kit, pinchd.desktop.Loader, pinchd.desktop.Bridge, objc.Runtime, objc.BlockRuntime, objc.BlockSys, std.Unsafe } fails { pinch.home.Refused, std.sys.IoError } {
+    let install = pinch.home.install()?
+    std.sys.Fs.make_dir_all(install.logs())?
+    if already_running(install.socket()) {
+        std.sys.Stdio.eprintln("pinchd is already running")
+        return
+    }
+    std.sys.Process.ignore_sigpipe()
+    // Nobody answered, so a socket that is still there is left from a crash.
+    let _ = try std.sys.Fs.remove(install.socket())
+    let pipes: (i32, i32) = if headless { (-1, -1) } else { pinchd.desktop.callback_pipe()? }
+    let listener = std.sys.Unix.listen(install.socket(), 128)?
+    let seconds = (try std.text.parse_u64(std.sys.Env.var("PINCH_STALE_AFTER_SECS") ?? "")).ok() ?? 7200
+    let bundle = pinchd.apps.app_bundle_path(pinch.home.self_exe() ?? "")
+    let cfg = pinchd.server.Config { install: install.clone(), roots: pinchd.disk.roots(install), stale_after_ms: seconds * 1000 }
+    let opened = pinchd.registry.open(install)
+    opened.desktop = !headless
+    let reg = std.sync.Mutex.new(opened)
+    let first: Option<pinchd.sampler.Sampler> = .Some(pinchd.sampler.new(bundle))
+    let smp = std.sync.Mutex.new(first)
+    let dsk = std.sync.Mutex.new(pinchd.disk.open(cfg.roots))
+    std.sys.Stdio.eprintln("pinchd listening")
+    if headless { pinchd.server.tick(reg, smp, dsk, cfg) }
+    let clients: std.sync.Channel<i32> = std.sync.Channel.new(0)
+    let asked: std.sync.Channel<bool> = std.sync.Channel.new(0)
+    let folders: std.sync.Channel<str> = std.sync.Channel.new(0)
+    let answers: std.sync.Channel<pinchd.desktop.Answered> = std.sync.Channel.new(0)
+    let ready: std.sync.Channel<bool> = std.sync.Channel.new(0)
+    let socket = std.os.into_raw(move listener)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..WORKERS { tasks.push_linear(fork { pinchd.server.serve(reg, smp, dsk, asked, folders, cfg, clients) }) }
+        tasks.push_linear(fork { collect(reg) })
+        tasks.push_linear(fork { pinchd.disk.scan_forever(cfg.roots, dsk, asked) })
+        tasks.push_linear(fork { pinchd.disk.purge_forever(cfg.roots, dsk, folders) })
+        tasks.push_linear(fork { pinchd.server.sample_forever(reg, smp, dsk, cfg, ready) })
+        tasks.push_linear(fork { pinchd.server.settle_forever(reg, smp, dsk, cfg, answers) })
+        tasks.push_linear(fork { accept(socket, clients) })
+        // AppKit takes the main thread and keeps it.
+        if headless { let _ = ready.send(true) } else { pinchd.desktop.run(reg, answers, ready, install, pipes) }
+        tasks.drain_with() { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release(move clients)
+    std.sync.Channel.release(move asked)
+    std.sync.Channel.release(move answers)
+    std.sync.Channel.release(move ready)
+    std.sync.Channel.release(move folders)
+    let _ = std.sync.Mutex.into_inner(move dsk)
+    let _ = std.sync.Mutex.into_inner(move smp)
+    let _ = std.sync.Mutex.into_inner(move reg)
+}
+
+priv fn accept(socket: i32, clients: view std.sync.Channel<i32>) needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.os.Libc, std.sys.Process } {
+    try { pinchd.server.accept_forever(socket, clients)? } catch {
+        // Nobody could reach this engine any more.
+        _ => { std.sys.Stdio.eprintln("Error: cannot wait for clients"); std.sys.Process.exit(1) }
+    }
+}
+
+priv fn collect(reg: view std.sync.Mutex<pinchd.registry.Registry>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.os.KqueueSys, pinchd.mac.Kernel } {
+    try { pinchd.server.collect_forever(reg)? } catch { _ => std.sys.Stdio.eprintln("cannot watch child processes; exit codes will be unknown") }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide {
+        std.sys.Host, pinchd.mac.Kernel, std.tasks.PoolTasks, std.os.KqueueSys, std.os.Libc
+        pinchd.desktop.Kit, pinchd.desktop.Loader, pinchd.desktop.Bridge, objc.Runtime, objc.BlockSys, objc.DarwinBlockRuntime
+    } {
+        try { start(std.os.args().contains("--headless"))?; 0u8 } catch {
+            pinch.home.Refused { message } => { std.sys.Stdio.eprintln("Error: $message"); 1u8 }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("Error: ${pinch.home.io_text(std.sys.IoError { kind, path: path.clone() })}: $path"); 1u8 }
+        }
+    } }
+}

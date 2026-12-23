@@ -1,0 +1,42 @@
+Package {
+    name: "pinchd"
+    entry: "pinchd.main"
+    deps: [
+        Dep { name: "pinch", source: .Path { path: "../core" } }
+        Dep { name: "objc", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "proc_listpids", "proc_pidinfo", "proc_pidpath", "proc_pid_rusage", "sysctl", "sysctlbyname"
+            "mach_host_self", "host_statistics64", "getuid", "getpgrp", "killpg", "kill", "waitpid", "kqueue", "kevent64"
+            "setiopolicy_np", "lstat"
+            // The menu bar item, notifications and the updater bridge.
+            "@indirect", "pinchd_before_install", "pinchd_clicked", "pinchd_did_receive", "pinchd_will_present"
+            "NSApplication", "NSBundle", "NSColor", "NSData", "NSDate", "NSImage"
+            "NSMutableArray", "NSObject", "NSRectFillUsingOperation", "NSScreen", "NSSet", "NSStatusBar"
+            "NSString", "UNMutableNotificationContent", "UNNotificationAction", "UNNotificationCategory"
+            "UNNotificationRequest", "UNNotificationSound", "UNUserNotificationCenter", "UTF8String"
+            "_Block_copy", "_Block_release", "actionIdentifier", "actionWithIdentifier:title:options:"
+            "addNotificationRequest:withCompletionHandler:", "addObject:", "alertSetting", "alloc", "array"
+            "authorizationStatus", "blood_objc_*", "bundleIdentifier", "button"
+            "categoryWithIdentifier:actions:intentIdentifiers:options:", "class_addMethod", "class_createInstance", "count"
+            "currentNotificationCenter", "enumerateIndexesUsingBlock:", "indexSetWithIndex:", "NSIndexSet", "dateWithTimeIntervalSinceNow:"
+            "defaultSound", "delegate", "dlopen", "dlsym", "drawInRect:", "finishLaunching", "frame"
+            "getDeliveredNotificationsWithCompletionHandler:"
+            "getNotificationSettingsWithCompletionHandler:", "identifier"
+            "imageWithSize:flipped:drawingHandler:", "initWithData:", "initWithBase64EncodedString:options:", "localizedDescription"
+            "mainBundle", "new", "nextEventMatchingMask:untilDate:inMode:dequeue:", "notification", "objc_*"
+            "objectAtIndex:", "object_getIndexedIvars", "pthread_main_np"
+            "removeDeliveredNotificationsWithIdentifiers:"
+            "removePendingNotificationRequestsWithIdentifiers:", "request"
+            "requestAuthorizationWithOptions:completionHandler:", "requestWithIdentifier:content:trigger:"
+            "screens", "sel_*", "sendEvent:", "set", "setAction:", "setActivationPolicy:", "setBody:"
+            "setCategoryIdentifier:", "setDelegate:", "setImage:", "setImagePosition:"
+            "setNotificationCategories:", "setSize:", "setSound:", "setTarget:", "setTemplate:", "setTitle:"
+            "setToolTip:", "setWithObject:", "sharedApplication", "statusItemWithLength:"
+            "stringWithUTF8String:", "systemOrangeColor", "systemRedColor", "systemStatusBar", "window"
+            "write"
+        ]
+        macos: Link { frameworks: ["AppKit", "UserNotifications"] }
+    }
+}

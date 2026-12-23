@@ -1,0 +1,63 @@
+/// The bundled Sparkle bridge (`native/updater/bridge.m`), when this app carries one. Builds
+/// without it report that updates are unavailable.
+namespace pinchd.desktop
+
+@target(os: "macos")
+pub shareable extern service Loader {
+    fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn find(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @c_symbol("pinchd_before_install") fn before_install_cb() -> std.ffi.CFn<fn() -> ()>
+}
+
+/// The bridge's functions, called through the addresses `dlsym` gave.
+@target(os: "macos")
+pub shareable extern service Bridge {
+    @indirect fn start(at: u64, before_install: std.ffi.CFn<fn() -> ()>) -> u8
+    @indirect fn status(at: u64, mut version: [u8]) -> u32
+    @indirect fn check(at: u64)
+    @indirect fn set_automatic(at: u64, on: u8)
+}
+
+@derive(Copy)
+priv struct Updater { status: u64, check: u64, set_automatic: u64 }
+
+/// Sparkle is about to replace the app: end the window first, so no old window outlives it.
+@c_fn("pinchd_before_install")
+pub fn before_install() {
+    provide { Kit, pinchd.mac.Kernel } { provide { std.Unsafe } {
+        let window = slot(Kit.delegate(Kit.shared_app(Kit.app_class())), WINDOW)
+        if window != 0 { let _ = pinchd.mac.signal(window.to_u32(), pinchd.mac.SIGKILL) }
+    } }
+}
+
+priv fn load_updater() -> Option<Updater> needs { Loader, Bridge, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let contents = pinch.paths.parent(pinch.paths.parent(pinch.home.self_exe() ?? "") ?? "") ?? ""
+    let path = "$contents/Frameworks/libpinch-updater.dylib"
+    if !pinch.home.exists(path) { return .None }
+    // Resolve everything now, and keep the names out of the global table.
+    let library = provide { std.mem.Arena } { Loader.open((try std.ffi.CStr.from_str(path)).ok() ?? std.ffi.cstr_static(""), 2 | 4) }
+    if library == 0 { std.sys.Stdio.eprintln("pinchd: cannot load the updater"); return .None }
+    let start = Loader.find(library, std.ffi.cstr_static("pinch_updater_start"))
+    let u = Updater {
+        status: Loader.find(library, std.ffi.cstr_static("pinch_updater_status"))
+        check: Loader.find(library, std.ffi.cstr_static("pinch_updater_check"))
+        set_automatic: Loader.find(library, std.ffi.cstr_static("pinch_updater_set_automatic"))
+    }
+    if start == 0 || u.status == 0 || u.check == 0 || u.set_automatic == 0 {
+        std.sys.Stdio.eprintln("pinchd: incomplete updater bridge")
+        return .None
+    }
+    if Bridge.start(start, Loader.before_install_cb()) == 0 { return .None }
+    .Some(u)
+}
+
+priv fn updater_status(u: Updater) -> pinch.proto.UpdateStatus needs { Bridge } {
+    let text: Vec<u8> = Vec.filled(256, 0u8)
+    let flags = Bridge.status(u.status, mut text[..])
+    let n = 0u64
+    while n < text.len() && text[n] != 0 { n += 1 }
+    let version: Option<str> = if n == 0 { .None } else { .Some(std.text.from_utf8_lossy(text[..n])) }
+    pinch.proto.UpdateStatus {
+        enabled: flags & 1 != 0, can_check: flags & 2 != 0, automatic_checks: flags & 4 != 0, available_version: version
+    }
+}

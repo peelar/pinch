@@ -1,0 +1,47 @@
+/// Path helpers with the semantics the Rust engine gets from `std::path`.
+namespace pinch.paths
+
+/// The text after the last `/`, or all of it.
+pub fn file_name(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        if path.byte(i - 1) == '/' { return path[i..].clone() }
+        i -= 1
+    }
+    path.clone()
+}
+
+/// The last non-empty component: `/a/b/` gives `b`, `/` gives nothing.
+pub fn last_component(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    let trimmed = path[..end].clone()
+    file_name(trimmed)
+}
+
+/// The directory holding `path`; `/` and a bare name have none.
+pub fn parent(path: str) -> Option<str> {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let i = end
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    if i == 0 || end <= 1 { return .None }
+    while i > 1 && path.byte(i - 1) == '/' { i -= 1 }
+    .Some(path[..i].clone())
+}
+
+/// Whether `path` is `base` or lies inside it, compared by whole components.
+pub fn is_within(path: str, base: str) -> bool {
+    let end = base.len()
+    while end > 1 && base.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { return false }
+    let b: view str = base[..end]
+    if !path.starts_with(b) { return false }
+    b == "/" || path.len() == end || path.byte(end) == '/'
+}
+
+/// `/Applications/Raycast.app` → `Raycast`.
+pub fn app_name(path: str) -> str {
+    let file = file_name(path)
+    if file.ends_with(".app") { file[..file.len() - 4].clone() } else { file }
+}

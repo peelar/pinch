@@ -1,0 +1,151 @@
+namespace pinchd.workloads
+
+const ZSH: str = "/bin/zsh"
+const NODE: str = "/opt/homebrew/bin/node"
+const PNPM: str = "/opt/homebrew/bin/pnpm"
+const CLAUDE: str = "/Users/me/.local/share/claude/versions/2.1.0"
+const PYTHON: str = "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python"
+
+priv fn one(pid: u32, parent: u32, pgid: u32, name: str, exe: str, mb: u64) -> pinchd.Proc {
+    pinchd.Proc {
+        pid, parent: .Some(parent), pgid, uid: 501, name: name.clone(), exe: .Some(exe.clone())
+        agent: name == "claude" || name == "codex", started_at_s: 1000 + pid.to_u64(), memory_bytes: mb << 20
+    }
+}
+
+priv fn table(list: Vec<pinchd.Proc>) -> Map<u32, pinchd.Proc> {
+    let m: Map<u32, pinchd.Proc> = Map.new()
+    for p in list { m.insert(p.pid, p.clone()) }
+    m
+}
+
+/// An agent in an app runs `pnpm test:e2e` through its shell. The test runner detaches its web
+/// server into a new group and launches a browser.
+priv fn agent_running_e2e() -> Vec<pinchd.Proc> {
+    [
+        one(10, 1, 10, "T3 Code", "/Applications/T3 Code.app/Contents/MacOS/T3 Code", 400)
+        one(20, 10, 20, "claude", CLAUDE, 500)
+        one(30, 20, 30, "zsh", ZSH, 5)
+        one(31, 30, 30, "pnpm", PNPM, 80)
+        one(32, 31, 30, "node", NODE, 900)
+        one(40, 32, 40, "node", NODE, 1200)
+        one(41, 40, 40, "node", NODE, 300)
+        one(50, 32, 50, "Chromium", "/Users/me/Library/Caches/ms-playwright/chromium-1200/chrome-mac/Chromium.app/Contents/MacOS/Chromium", 2000)
+    ]
+}
+
+/// The workload rooted at a group, as `(groups, pids, representative, origin)`.
+priv fn rooted(found: Vec<Found>, pgid: u32) -> Option<Found> {
+    for w in found {
+        if w.groups[0].pgid == pgid { return .Some(w.clone()) }
+    }
+    .None
+}
+
+test "a command and the groups it detaches are one workload" {
+    let found = find(table(agent_running_e2e()), 999, 501)
+    let .Some(e2e) = rooted(found, 30) else { assert false; return }
+    assert e2e.groups.len() == 2 && e2e.groups[1].pgid == 40
+    assert e2e.groups[1].members == [(40, 1040), (41, 1041)]
+    assert e2e.pids.len() == 5
+    assert e2e.memory_bytes == 2485 << 20
+    // Named after pnpm, not the agent's shell.
+    assert e2e.representative == 31
+    // The agent is its own workload; T3 Code and the browser are apps.
+    let .Some(agent) = rooted(found, 20) else { assert false; return }
+    assert agent.pids == [20]
+    assert rooted(found, 10).is_none() && rooted(found, 50).is_none()
+}
+
+test "a command keeps its group after its shell exits" {
+    let procs = table(agent_running_e2e())
+    let _ = procs.remove(30)
+    let _ = procs.modify(31) { mut p => p.parent = .Some(1) }
+    let .Some(e2e) = rooted(find(procs, 999, 501), 30) else { assert false; return }
+    assert e2e.groups[0].members[0] == (31, 1031)
+    assert e2e.origin == 31 && e2e.groups.len() == 2
+}
+
+test "an agent that does not lead its group keeps its commands separate" {
+    let found = find(table([
+        one(20, 10, 20, "node", NODE, 80)
+        one(21, 20, 20, "codex", "/Users/me/.codex/bin/codex", 300)
+        one(30, 21, 30, "zsh", ZSH, 5)
+        one(31, 30, 30, "cargo", "/Users/me/.cargo/bin/cargo", 900)
+    ]), 999, 501)
+    let .Some(session) = rooted(found, 20) else { assert false; return }
+    assert session.groups.len() == 1
+    assert rooted(found, 30).is_some()
+}
+
+test "a pipeline is named after its heaviest command" {
+    let found = find(table([
+        one(30, 20, 30, "zsh", ZSH, 5)
+        one(32, 30, 30, "tail", "/usr/bin/tail", 1)
+        one(33, 30, 30, "cargo", "/Users/me/.cargo/bin/cargo", 40)
+        one(34, 33, 30, "rustc", "/Users/me/.rustup/rustc", 900)
+    ]), 999, 501)
+    assert found[0].representative == 33
+}
+
+test "terminal jobs stay separate from the login shell" {
+    let found = find(table([
+        one(10, 1, 10, "Terminal", "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal", 100)
+        one(11, 10, 11, "login", "/usr/bin/login", 1)
+        one(12, 11, 12, "-zsh", ZSH, 5)
+        one(13, 12, 13, "pnpm", PNPM, 50)
+        one(14, 13, 13, "node", NODE, 700)
+    ]), 999, 501)
+    let .Some(job) = rooted(found, 13) else { assert false; return }
+    assert job.groups.len() == 1
+    let .Some(shell) = rooted(found, 12) else { assert false; return }
+    assert shell.pids == [12]
+}
+
+test "skips system, other users and Pinch itself" {
+    let root = one(60, 1, 60, "node", NODE, 100)
+    root.uid = 0
+    let found = find(table([
+        one(5, 1, 5, "cloudd", "/System/Library/PrivateFrameworks/cloudd", 100)
+        one(6, 1, 6, "mdworker", "/usr/libexec/mdworker", 100)
+        root
+        one(70, 1, 70, "pinchd", "/opt/pinch/pinchd", 20)
+        one(80, 1, 80, "python3", PYTHON, 100)
+    ]), 70, 501)
+    // A script on the system Python is still somebody's command.
+    assert found.len() == 1 && found[0].groups[0].pgid == 80
+}
+
+priv fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in std.text.split(line, " ") { out.push(word.clone()) }
+    out
+}
+
+test "names commands by what they run" {
+    assert command_name(words("/opt/homebrew/bin/pnpm test:e2e"), "x") == "pnpm test:e2e"
+    assert command_name(words("node /repo/node_modules/.bin/playwright test --workers 8 --headed"), "x") == "playwright test --workers 8"
+    assert command_name([], "cargo") == "cargo"
+    // macOS's framework Python runs as `Python`.
+    assert command_name(words("/Library/Frameworks/Python3.framework/Python burn.py 6"), "x") == "burn.py 6"
+    assert agent_label("node", words("node /usr/local/bin/gemini")) == .Some("Gemini CLI")
+    assert agent_label("claude", []) == .Some("Claude Code")
+    assert agent_label("zsh", words("/bin/zsh -c ls")).is_none()
+}
+
+priv fn load(cpu: f32, pressure: Option<pinch.proto.MemoryPressure>) -> pinch.proto.SystemMetrics {
+    pinch.proto.SystemMetrics { cpu_percent: .Some(cpu), memory_pressure: pressure }
+}
+
+test "strain needs sustained cpu but memory pressure counts at once" {
+    let t = StrainTracker {}
+    for i in 0..4 { assert t.update(load(95.0, .None), i).is_none() }
+    assert t.update(load(95.0, .None), 100) == .Some(pinch.proto.Strain { since_ms: 100, cause: .Cpu, critical: false })
+    // A dip does not end it; calm has to last.
+    assert t.update(load(20.0, .None), 200).is_some()
+    assert t.update(load(95.0, .None), 300) is .Some(s) && s.since_ms == 100
+    for i in 0..4 { assert t.update(load(20.0, .None), 400 + i).is_some() }
+    assert t.update(load(20.0, .None), 500).is_none()
+    assert t.update(load(10.0, .Some(.Critical)), 600) == .Some(pinch.proto.Strain { since_ms: 600, cause: .Memory, critical: true })
+    assert t.update(load(10.0, .Some(.Normal)), 700).is_some()
+}

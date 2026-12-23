@@ -1,0 +1,663 @@
+/// What coding agents leave on disk: worktrees nobody removed, scratch and temporary folders of
+/// finished sessions, and containers whose project folder is gone.
+///
+/// A scan runs in the background at low disk priority and its result is cached, so requests never
+/// wait on it. Everything is kept unless the evidence says the work is finished and safe: git
+/// state, what the owning agent app says about the thread, how long the folder sat untouched, and
+/// whether a process still runs in it. Deleting checks all of that again.
+namespace pinchd.disk
+
+const DAY_MS: u64 = 86_400_000
+/// A folder untouched this long, with no thread saying otherwise, is done.
+const UNTOUCHED_DAYS: u64 = 7
+/// Folders looked at once. Each mostly waits on the file system.
+const HELPERS: u64 = 4
+const FIRST_SCAN_NS: u64 = 60_000_000_000
+const SCAN_EVERY_NS: u64 = 21_600_000_000_000
+
+/// Where agents keep their folders. `PINCH_DISK_HOME` points every location at a test directory
+/// and turns Docker off, so deleting can be tried without touching real work.
+pub struct Roots {
+    pub home: str
+    /// Claude Code's per-session temporary folders.
+    pub session_temp: str
+    pub vibe_kanban: str
+    pub trash: str
+    /// macOS protects the real Trash, so its own `trash` command moves things there.
+    pub system_trash: bool
+    pub docker: bool
+    pub cache: str
+    /// Removed worktrees whose files are still being deleted.
+    pub deleting: str
+    /// The environment helper programs get: git must neither ask for a password nor take locks.
+    pub env: Vec<str>
+}
+
+pub fn roots(install: pinch.home.Install) -> Roots needs { std.sys.Env, std.sys.Fs, pinchd.mac.Kernel } {
+    let env: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() { if k != "GIT_TERMINAL_PROMPT" && k != "GIT_OPTIONAL_LOCKS" { env.push("$k=$v") } }
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("GIT_OPTIONAL_LOCKS=0")
+    let (cache, deleting) = ("${install.state}/disk.json", "${install.state}/deleting")
+    if std.sys.Env.var("PINCH_DISK_HOME") is .Some(home) {
+        return Roots {
+            home: home.clone(), session_temp: "$home/claude-tmp", vibe_kanban: "$home/vibe-kanban/worktrees"
+            trash: "$home/.Trash", system_trash: false, docker: false, cache, deleting, env
+        }
+    }
+    let home = install.user_home.clone()
+    let temp = std.sys.Env.var("TMPDIR") ?? "/tmp/"
+    Roots {
+        session_temp: "/private/tmp/claude-${pinchd.mac.uid()}", vibe_kanban: "${if temp.ends_with("/") { temp } else { "$temp/" }}vibe-kanban/worktrees"
+        trash: "$home/.Trash", system_trash: pinch.home.exists("/usr/bin/trash"), docker: true, cache, deleting, env, home
+    }
+}
+
+/// How a leftover was found, which decides how it is checked and removed.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "snake_case", tag: "type")
+pub enum Source {
+    Worktree
+    /// A T3 Code chat's folder outside any repository.
+    Scratch
+    /// Claude Code's temporary folder for a session in `folder`.
+    SessionTemp { folder: str }
+    Container
+}
+
+/// A measured size, and the modification times that change when it is likely to: installs, builds,
+/// commits and checkouts. Walking a checkout full of dependencies takes tens of seconds, so it is
+/// measured again only when those change.
+pub struct Sized { pub print: Vec<u64>, pub usage: Usage }
+
+/// The Rust engine writes this pair as a two-element list.
+impl std.Json for Sized {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        put(mut out, mut at, '[')
+        std.Json.to_json(x.print, mut out, mut at)
+        put(mut out, mut at, ',')
+        std.Json.to_json(x.usage, mut out, mut at)
+        put(mut out, mut at, ']')
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        take(bytes, mut at, '[')?
+        let print: Vec<u64> = std.Json.from_json_at(bytes, mut at, depth + 1)?
+        take(bytes, mut at, ',')?
+        let usage: Usage = std.Json.from_json_at(bytes, mut at, depth + 1)?
+        take(bytes, mut at, ']')?
+        Sized { print, usage }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a size", found: .Missing } }
+}
+
+priv fn put(mut out: [u8], mut at: u64, b: u8) {
+    if at < out.len() { out[at] = b }
+    at += 1
+}
+
+priv fn take(bytes: [u8], mut at: u64, b: u8) fails { std.json.Bad } {
+    while at < bytes.len() && std.text.is_ascii_space(bytes[at]) { at += 1 }
+    if at >= bytes.len() || bytes[at] != b { fail std.json.Bad { at, expected: "a fingerprint and a size", found: .Str } }
+    at += 1
+}
+
+@derive(std.Json)
+pub struct Cache {
+    pub report: pinch.proto.DiskReport = pinch.proto.DiskReport {}
+    @std.Json(default: true) pub sources: Map<str, Source>
+    @std.Json(default: true) pub sizes: Map<str, Sized>
+}
+
+pub struct State {
+    pub cache: Cache
+    /// Working directories of every process, from the last sample.
+    pub busy: Vec<str> = []
+    /// Folders moved aside for deleting so far.
+    pub staged: u64 = 0
+}
+
+pub fn open(r: Roots) -> State needs { std.sys.Fs } {
+    let cache: Option<Cache> = .None
+    if pinch.home.read(r.cache) is .Some(text) { cache = (try std.json.decode<Cache>(text)).ok() }
+    let s = State { cache: cache ?? Cache { sources: Map.new(), sizes: Map.new() } }
+    s.cache.report.scanning = false
+    s
+}
+
+priv fn save(s: State, r: Roots) needs { std.sys.Fs } { let _ = pinch.home.replace(r.cache, std.json.encode(s.cache)) }
+
+priv fn busy_in(s: State, folder: str) -> bool {
+    for cwd in s.busy { if pinch.paths.is_within(cwd, folder) { return true } }
+    false
+}
+
+/// The last scan, with anything a process now runs in held back.
+pub fn report(s: State) -> pinch.proto.DiskReport {
+    let out = s.cache.report.clone()
+    for l in mut out.leftovers {
+        if l.kind == .Container || !busy_in(s, l.path) { continue }
+        l.deletable = false
+        let reasons: Vec<str> = ["A process is running in it"]
+        for old in l.reasons.clone() { reasons.push(old.clone()) }
+        l.reasons = reasons
+    }
+    out
+}
+
+// ---- finding leftovers -----------------------------------------------------
+
+/// Folders each agent app creates for its sessions, and how many levels down they are.
+priv fn agent_roots(r: Roots) -> Vec<(pinch.proto.AgentTool, str, u64)> {
+    let h = r.home.clone()
+    [
+        (.T3Code, "$h/.t3/worktrees", 2)
+        (.Codex, "$h/.codex/worktrees", 2)
+        (.Conductor, "$h/conductor/workspaces", 2)
+        (.Cursor, "$h/.cursor/worktrees", 2)
+        (.Grok, "$h/.grok/worktrees", 2)
+        (.Sculptor, "$h/.sculptor/workspaces", 1)
+        (.VibeKanban, r.vibe_kanban.clone(), 1)
+    ]
+}
+
+priv fn tool_of(r: Roots, path: str) -> Option<pinch.proto.AgentTool> {
+    if pinch.paths.is_within(path, "${r.home}/.t3") { return .Some(.T3Code) }
+    if pinch.paths.is_within(path, r.session_temp) || "$path/".contains("/.claude/") { return .Some(.ClaudeCode) }
+    for (tool, root, _) in agent_roots(r) { if pinch.paths.is_within(path, root) { return .Some(tool) } }
+    .None
+}
+
+/// Linked worktrees agents created: in each app's folder, and in `.claude/worktrees` of every
+/// repository those belong to.
+priv fn find_worktrees(r: Roots, t: Threads) -> Vec<str> needs { std.sys.Fs } {
+    let found: Set<str> = Set.new()
+    let projects: Set<str> = Set.new()
+    for p in t.projects { let _ = projects.insert(p.clone()) }
+    for (tool, root, depth) in agent_roots(r) {
+        let level: Vec<str> = [root.clone()]
+        for _ in 0..depth {
+            let next: Vec<str> = []
+            for dir in level { for child in children(dir) { next.push(child.clone()) } }
+            level = next
+        }
+        for dir in level {
+            // Sculptor checks out into `<workspace>/code`.
+            let path = if tool == .Sculptor { "$dir/code" } else { dir.clone() }
+            if worktree_git_dir(path).is_none() { continue }
+            if pinch.home.project_root(path) is .Some(project) { let _ = projects.insert(project.clone()) }
+            let _ = found.insert(path)
+        }
+    }
+    for project in projects.items_view() {
+        for path in children("$project/.claude/worktrees") { if worktree_git_dir(path).is_some() { let _ = found.insert(path.clone()) } }
+    }
+    let out: Vec<str> = []
+    for path in found.items_view() { out.push(path.clone()) }
+    out.sort()
+    out
+}
+
+/// Claude Code names a session's temporary folder after the session's folder, with every character
+/// other than a letter or digit replaced by `-`.
+priv fn encode(path: str) -> str {
+    let out = ""
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b >= 0x80 && b < 0xc0 { continue }
+        if std.text.is_ascii_alnum(b) { out.push_byte(b) } else { out.push("-") }
+    }
+    out
+}
+
+priv struct Finding { leftover: pinch.proto.Leftover, source: Source }
+
+/// Deleting reads a folder in full; a scan of one worktree is either a finding or why it failed.
+priv struct Looked { finding: Option<Finding> = .None, note: str = "" }
+
+priv fn look_at(paths: Vec<str>, at: std.sync.Atomic<u64>, r: Roots, t: Threads, running: Vec<str>, out: view std.sync.Mutex<Vec<Looked>>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, pinchd.mac.Kernel } {
+    pinchd.mac.throttle_disk(true)
+    while true {
+        let i = at.fetch_add(1, .Relaxed)
+        if i >= paths.len() { break }
+        let looked = try {
+            Looked { finding: .Some(Finding { leftover: inspect_worktree(paths[i], r, t, running)?, source: .Worktree }) }
+        } catch { pinch.home.Refused { message } => Looked { note: "${paths[i]}: $message" } }
+        out.with { mut all => all.push(looked.clone()) }
+    }
+    pinchd.mac.throttle_disk(false)
+}
+
+priv fn scan(r: Roots) -> (Vec<Finding>, Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, pinchd.mac.Kernel } {
+    let t = load_threads(r.home, r.env)
+    let notes: Vec<str> = []
+    if t.t3 is .Unreadable(why) { notes.push("Couldn't read T3 Code's threads: $why") }
+    if t.codex is .Unreadable(why) { notes.push("Couldn't read Codex's threads: $why") }
+    // Only containers started from an agent's folder are agent leftovers.
+    let compose: Vec<Container> = []
+    if r.docker {
+        try { for c in containers(r.home, true, r.env)? { if tool_of(r, c.working_dir).is_some() { compose.push(c.clone()) } } } catch {
+            pinch.home.Refused { message } => notes.push("Couldn't list Docker containers: $message")
+        }
+    }
+    let running: Vec<str> = []
+    for c in compose { if c.running { running.push(c.working_dir.clone()) } }
+
+    let worktrees = find_worktrees(r, t)
+    let at = std.sync.Atomic.new<u64>(0)
+    let results = std.sync.Mutex.new<Vec<Looked>>([])
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..HELPERS { tasks.push_linear(fork { look_at(worktrees, at, r, t, running, results) }) }
+        tasks.drain_with() { move task => std.tasks.Task.join_ok(move task) }
+    }
+    let found: Vec<Finding> = []
+    for looked in std.sync.Mutex.into_inner(move results) {
+        if looked.finding is .Some(f) { found.push(f.clone()) } else { notes.push(looked.note.clone()) }
+    }
+    let scratch = children("${r.home}/.t3/scratch")
+    for folder in scratch { found.push(Finding { leftover: inspect_scratch(folder, t, false), source: .Scratch }) }
+    for c in compose {
+        if !pinch.home.exists(c.working_dir) { found.push(Finding { leftover: judge_container(c, r), source: .Container }) }
+    }
+
+    // An encoded name cannot be decoded, so match it against folders we know of. Different paths
+    // can encode to the same name (`a/b` and `a.b`), so a folder counts as gone only when every
+    // path it could be is gone.
+    let known: Map<str, Vec<str>> = Map.new()
+    for path in worktrees { known.push_entry(encode(path), path.clone()) }
+    for path in thread_paths(t) { known.push_entry(encode(path), path.clone()) }
+    for path in scratch { known.push_entry(encode(path), path.clone()) }
+    for temp in children(r.session_temp) {
+        let .Some(candidates) = known.get_cloned(pinch.paths.file_name(temp)) else { continue }
+        let alive = false
+        for p in candidates { if pinch.home.exists(p) { alive = true } }
+        if alive { continue }
+        let folder = candidates[0].clone()
+        found.push(Finding { leftover: inspect_session_temp(temp, folder, running, false), source: .SessionTemp(folder) })
+    }
+    // Worktrees finish in any order; keep the report stable between scans.
+    found.sort_by() { a, b => std.text.cmp(a.leftover.path, b.leftover.path) }
+    (found, notes)
+}
+
+/// Deletable first, then the biggest.
+priv fn sort(mut list: Vec<pinch.proto.Leftover>) {
+    list.sort_by() { a, b =>
+        if a.deletable != b.deletable {
+            if a.deletable { .Less } else { .Greater }
+        } else { size_rank(b).cmp(size_rank(a)) }
+    }
+}
+
+/// An unmeasured folder comes after an empty one.
+priv fn size_rank(l: pinch.proto.Leftover) -> u64 { if l.freeable_bytes is .Some(n) { n + 1 } else { 0 } }
+
+priv fn fingerprint(path: str) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    for p in [path.clone(), "$path/node_modules", "$path/target", "$path/.next"] { out.push(own_mtime_ms(p)) }
+    if worktree_git_dir(path) is .Some(dir) {
+        out.push(own_mtime_ms("$dir/index"))
+        out.push(own_mtime_ms("$dir/logs/HEAD"))
+    }
+    out
+}
+
+/// Put the verdicts of a scan in place at once; sizes fill in as they are measured. Returns the
+/// folders to measure.
+priv fn publish(mut s: State, r: Roots, findings: Vec<Finding>, notes: Vec<str>) -> Vec<(str, Vec<u64>)> needs { std.sys.Fs, std.sys.Clock } {
+    let pending: Vec<(str, Vec<u64>)> = []
+    let sources: Map<str, Source> = Map.new()
+    let sizes: Map<str, Sized> = Map.new()
+    let list: Vec<pinch.proto.Leftover> = []
+    for f in findings {
+        let l = f.leftover.clone()
+        if l.kind != .Container {
+            // Drop what was deleted while this scan looked around.
+            if !pinch.home.exists(l.path) { continue }
+            let print = fingerprint(l.path)
+            if s.cache.sizes.get_cloned(l.id) is .Some(old) {
+                sizes.insert(l.id.clone(), old.clone())
+                if old.print == print { l.freeable_bytes = .Some(old.usage.freeable_bytes) }
+            }
+            if l.freeable_bytes.is_none() { pending.push((l.id.clone(), print)) }
+        }
+        sources.insert(l.id.clone(), f.source.clone())
+        list.push(l)
+    }
+    sort(mut list)
+    s.cache = Cache {
+        report: pinch.proto.DiskReport {
+            scanned_at_ms: .Some(pinch.home.now_ms()), scanning: !pending.is_empty(), leftovers: list, notes: notes.clone()
+        }
+        sources, sizes
+    }
+    save(s, r)
+    pending
+}
+
+priv fn measure_all(pending: Vec<(str, Vec<u64>)>, at: std.sync.Atomic<u64>, r: Roots, state: view std.sync.Mutex<State>)
+    needs { std.sys.Fs, std.os.Libc, pinchd.mac.Kernel } {
+    pinchd.mac.throttle_disk(true)
+    while true {
+        let i = at.fetch_add(1, .Relaxed)
+        if i >= pending.len() { break }
+        let one = pending[i].clone()
+        let usage = measure(one.0)
+        state.with { mut s => measured(mut s, r, one, usage) }
+    }
+    pinchd.mac.throttle_disk(false)
+}
+
+priv fn measured(mut s: State, r: Roots, one: (str, Vec<u64>), usage: Usage) needs { std.sys.Fs } {
+    for l in mut s.cache.report.leftovers { if l.id == one.0 { l.freeable_bytes = .Some(usage.freeable_bytes) } }
+    s.cache.sizes.insert(one.0.clone(), Sized { print: one.1.clone(), usage })
+    // Keep progress if the engine quits mid-scan.
+    if s.cache.sizes.len() % 10 == 0 { save(s, r) }
+}
+
+pub fn scan_once(r: Roots, state: view std.sync.Mutex<State>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, std.tasks.Tasks, pinchd.mac.Kernel } {
+    state.with { mut s => s.cache.report.scanning = true }
+    let (found, notes) = scan(r)
+    let pending = state.with { mut s => publish(mut s, r, found, notes) }
+    let at = std.sync.Atomic.new<u64>(0)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..HELPERS { tasks.push_linear(fork { measure_all(pending, at, r, state) }) }
+        tasks.drain_with() { move task => std.tasks.Task.join_ok(move task) }
+    }
+    state.with { mut s => finish(mut s, r) }
+}
+
+priv fn finish(mut s: State, r: Roots) needs { std.sys.Fs } {
+    s.cache.report.scanning = false
+    sort(mut s.cache.report.leftovers)
+    save(s, r)
+}
+
+/// Scan shortly after startup, every few hours, and when asked. Requests that arrive during a scan
+/// lead to one more.
+pub fn scan_forever(r: Roots, state: view std.sync.Mutex<State>, asked: view std.sync.Channel<bool>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, std.tasks.Tasks, pinchd.mac.Kernel } {
+    let wait = FIRST_SCAN_NS
+    while true {
+        let _ = asked.recv_timeout(wait)
+        while asked.try_recv() is .Ok(_) {}
+        scan_once(r, state)
+        wait = SCAN_EVERY_NS
+    }
+}
+
+/// Delete removed worktrees' files one folder at a time, starting with what an earlier engine left
+/// when it quit.
+pub fn purge_forever(r: Roots, state: view std.sync.Mutex<State>, folders: view std.sync.Channel<str>) needs { std.sys.Fs } {
+    for folder in children(r.deleting) { purge(folder, state) }
+    while (try folders.recv()).ok() is .Some(folder) { purge(folder, state) }
+}
+
+priv fn purge(folder: str, state: view std.sync.Mutex<State>) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(folder)? } catch {
+        std.sys.IoError { kind, path } => {
+            let note = "Couldn't finish deleting $folder: ${pinch.home.io_text(std.sys.IoError { kind, path })}"
+            state.with { mut s => s.cache.report.notes.push(note.clone()) }
+        }
+    }
+}
+
+// ---- judging ---------------------------------------------------------------
+
+priv fn idle_days(newest: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
+    let .Some(ms) = newest else { return .None }
+    .Some(pinchd.minus(pinch.home.now_ms(), ms) / DAY_MS)
+}
+
+priv fn plural(n: u64, word: str) -> str { if n == 1 { "$n $word" } else { "$n ${word}s" } }
+
+priv fn thread_keeps(fact: ThreadFact, tool: Option<pinch.proto.AgentTool>) -> Option<str> {
+    match fact {
+        .Known(.Open) => .Some("Its thread is still open")
+        .Known(.Pinned) => .Some("Its thread is pinned")
+        .Unknown => .Some("Couldn't read ${if tool is .Some(t) { t.label() } else { "its app" }}'s threads")
+        _ => .None
+    }
+}
+
+/// Keep reasons come first; with none, the worktree goes once its thread is finished, or, when no
+/// thread says so, after a week untouched.
+priv fn judge_worktree(g: GitFacts, fact: ThreadFact, idle: Option<u64>, container: bool, tool: Option<pinch.proto.AgentTool>) -> (bool, Vec<str>) {
+    let keep: Vec<str> = []
+    if !g.registered {
+        keep.push("Git no longer tracks this worktree, so its work can't be checked")
+    } else {
+        if g.locked { keep.push("Git has it locked; an agent may be using it") }
+        if g.changes > 0 { keep.push(plural(g.changes, "uncommitted change")) }
+        if g.detached_unsaved { keep.push("Has commits that no branch contains") }
+        if !g.unrebuildable.is_empty() {
+            let shown = g.unrebuildable[..std.num.min(g.unrebuildable.len(), 3)].to_vec()
+            keep.push("Ignored files may be the only copy: ${std.text.join(shown, ", ")}")
+        }
+    }
+    if thread_keeps(fact, tool) is .Some(why) { keep.push(why.clone()) }
+    if container { keep.push("A running container uses it") }
+    if idle == .Some(0) { keep.push("Used in the last day") }
+    if !keep.is_empty() { return (false, keep) }
+
+    let days = idle ?? 0
+    let done: Vec<str> = []
+    match fact {
+        .Known(.Settled) => done.push("Its thread is settled")
+        .Known(.Archived) => done.push("Its thread is archived")
+        .Known(.Deleted) => done.push("Its thread was deleted")
+        _ => if days >= UNTOUCHED_DAYS { done.push("Untouched for $days days") }
+    }
+    if done.is_empty() { return (false, ["Used ${plural(days, "day")} ago; waiting for $UNTOUCHED_DAYS days untouched"]) }
+    let branch = g.branch.clone() ?? "(detached)"
+    done.push(if g.local_commits == 0 { "Every commit is on a remote" }
+        else if g.merged { "Branch $branch is merged" }
+        else { "Branch $branch keeps its ${plural(g.local_commits, "local commit")}" })
+    (true, done)
+}
+
+priv fn inspect_worktree(path: str, r: Roots, t: Threads, running: Vec<str>) -> pinch.proto.Leftover
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { pinch.home.Refused } {
+    let tool = tool_of(r, path)
+    let g = inspect_git(path, r.env)?
+    // `docker compose up -d` leaves no process inside the folder, so look for running containers
+    // started from it or from its session's temporary folder.
+    let temp = "${r.session_temp}/${encode(path)}"
+    let container = false
+    for dir in running { if pinch.paths.is_within(dir, path) || pinch.paths.is_within(dir, temp) { container = true } }
+    // Edits to tracked files show up as uncommitted changes, so commits, checkouts, staging and the
+    // folder itself say when it was last used.
+    let newest = std.num.max(g.activity_ms ?? 0, own_mtime_ms(path))
+    let modified: Option<u64> = if newest > 0 { .Some(newest) } else { .None }
+    let fact = t.fact(tool, path)
+    let idle = idle_days(modified)
+    let (deletable, reasons) = judge_worktree(g, fact, idle, container, tool)
+    if deletable {
+        g.unrebuildable = unrebuildable_ignored(path, r.env)?
+        let (still, why) = judge_worktree(g, fact, idle, container, tool)
+        deletable = still
+        reasons = why
+    }
+    pinch.proto.Leftover {
+        id: path.clone(), kind: .Worktree, tool, path: path.clone(), project: g.project.clone(), branch: g.branch.clone()
+        freeable_bytes: .None, modified_ms: modified, deletable, reasons
+    }
+}
+
+/// A chat's scratch folder may hold what the user asked for, so it goes only after the chat itself
+/// is archived or deleted and a week has passed.
+priv fn judge_scratch(fact: ThreadFact, idle: Option<u64>) -> (bool, Vec<str>) {
+    if thread_keeps(fact, .Some(.T3Code)) is .Some(why) { return (false, [why.clone()]) }
+    let finished = match fact {
+        .Known(.Archived) => "Its chat is archived"
+        .Known(.Deleted) => "Its chat was deleted"
+        _ => return (false, ["Its chat is not archived; the files may be yours"])
+    }
+    if idle is .Some(days) && days >= UNTOUCHED_DAYS { return (true, [finished, "Untouched for $days days"]) }
+    (false, ["$finished, but it was used in the last $UNTOUCHED_DAYS days"])
+}
+
+/// Scans look one level deep; deleting walks the whole folder, so a recent write anywhere inside
+/// keeps it.
+priv fn newest_ms(path: str, deep: bool) -> Option<u64> needs { std.sys.Fs, std.sys.Process } {
+    let newest = own_mtime_ms(path)
+    let .Some(entries) = (try std.sys.Fs.list(path)).ok() else { return if newest > 0 { .Some(newest) } else { .None } }
+    for e in entries {
+        let below = "$path/${e.name}"
+        newest = std.num.max(newest, own_mtime_ms(below))
+        if deep && e.kind is .Dir { newest = std.num.max(newest, newest_ms(below, true) ?? 0) }
+    }
+    if newest > 0 { .Some(newest) } else { .None }
+}
+
+priv fn folder_leftover(path: str, tool: pinch.proto.AgentTool, project: Option<str>, newest: Option<u64>, deletable: bool, reasons: Vec<str>) -> pinch.proto.Leftover {
+    pinch.proto.Leftover {
+        id: path.clone(), kind: .Folder, tool: .Some(tool), path: path.clone(), project: project.clone(), branch: .None
+        freeable_bytes: .None, modified_ms: newest, deletable, reasons: reasons.clone()
+    }
+}
+
+priv fn inspect_scratch(path: str, t: Threads, deep: bool) -> pinch.proto.Leftover needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let newest = newest_ms(path, deep)
+    let (deletable, reasons) = judge_scratch(t.fact(.Some(.T3Code), path), idle_days(newest))
+    folder_leftover(path, .T3Code, .None, newest, deletable, reasons)
+}
+
+priv fn inspect_session_temp(path: str, folder: str, running: Vec<str>, deep: bool) -> pinch.proto.Leftover needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let newest = newest_ms(path, deep)
+    let keep: Vec<str> = []
+    let used = false
+    for dir in running { if pinch.paths.is_within(dir, path) { used = true } }
+    if used { keep.push("A running container uses it") }
+    if pinch.home.exists(folder) { keep.push("Its session's folder exists again") }
+    if (idle_days(newest) ?? 0) < 1 { keep.push("Used in the last day") }
+    if keep.is_empty() {
+        return folder_leftover(path, .ClaudeCode, .Some(folder.clone()), newest, true, ["Session folder is gone", "Session folder: $folder"])
+    }
+    folder_leftover(path, .ClaudeCode, .Some(folder.clone()), newest, false, keep)
+}
+
+priv fn judge_container(c: Container, r: Roots) -> pinch.proto.Leftover needs { std.sys.Fs } {
+    let gone = !pinch.home.exists(c.working_dir)
+    let reasons: Vec<str> = if c.running { ["Still running"] } else if !gone { ["Its folder exists again"] }
+        else { ["Stopped; folder is gone", "Started from ${c.working_dir}"] }
+    pinch.proto.Leftover {
+        id: c.id.clone(), kind: .Container, tool: tool_of(r, c.working_dir), path: c.name.clone(), project: .Some(c.working_dir.clone())
+        branch: .None, freeable_bytes: .Some(c.writable_bytes), modified_ms: .None, deletable: !c.running && gone, reasons
+    }
+}
+
+// ---- deleting --------------------------------------------------------------
+
+/// Check each leftover again, from scratch, and remove it only if it is still safe to. A worktree's
+/// files are deleted in the background.
+pub fn delete(ids: Vec<str>, r: Roots, state: view std.sync.Mutex<State>, folders: view std.sync.Channel<str>) -> Vec<pinch.proto.Deletion>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let t = load_threads(r.home, r.env)
+    let out: Vec<pinch.proto.Deletion> = []
+    for id in ids {
+        let result = try {
+            pinch.proto.Outcome { ok: .Some(delete_one(id, r, t, state, folders)?) }
+        } catch { pinch.home.Refused { message } => pinch.proto.Outcome { err: .Some(message) } }
+        state.with { mut s => settle(mut s, r, id, result) }
+        out.push(pinch.proto.Deletion { id: id.clone(), result })
+    }
+    out
+}
+
+/// Drop a removed leftover from the report, or show why it stayed until the next scan looks again.
+priv fn settle(mut s: State, r: Roots, id: str, result: pinch.proto.Outcome) needs { std.sys.Fs } {
+    let kept: Vec<pinch.proto.Leftover> = []
+    for l in s.cache.report.leftovers {
+        if l.id != id { kept.push(l.clone()); continue }
+        if result.err is .Some(why) {
+            let stays = l.clone()
+            stays.deletable = false
+            stays.reasons = [why.clone()]
+            kept.push(stays)
+        }
+    }
+    s.cache.report.leftovers = kept
+    if result.ok.is_some() { let _ = s.cache.sources.remove(id) }
+    save(s, r)
+}
+
+priv fn ensure_deletable(l: pinch.proto.Leftover) fails { pinch.home.Refused } {
+    if !l.deletable { pinchd.registry.refuse<()>(if l.reasons.is_empty() { "Not safe to remove" } else { l.reasons[0].clone() })? }
+}
+
+priv fn running_dirs(r: Roots) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<str> = []
+    if !r.docker { return out }
+    let .Some(all) = (try containers(r.home, false, r.env)).ok() else { return out }
+    for c in all { if c.running { out.push(c.working_dir.clone()) } }
+    out
+}
+
+priv fn delete_one(id: str, r: Roots, t: Threads, state: view std.sync.Mutex<State>, folders: view std.sync.Channel<str>) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { pinch.home.Refused } {
+    let listed = state.with { mut s => s.cache.sources.get_cloned(id) }
+    let .Some(source) = listed else {
+        return pinchd.registry.refuse("Not in the last scan; scan again first")?
+    }
+    let in_use = state.with { mut s => busy_in(s, id) }
+    if source != .Container && in_use { return pinchd.registry.refuse("A process is running in it")? }
+    match source {
+        .Worktree => {
+            let l = inspect_worktree(id, r, t, running_dirs(r))?
+            ensure_deletable(l)?
+            let project = l.project.clone() ?? ""
+            if project.is_empty() || !is_dir(project) { return pinchd.registry.refuse("Its repository is gone")? }
+            let n = state.with { mut s => next_staged(mut s) }
+            if (try std.sys.Fs.make_dir_all(r.deleting)).is_err() { return pinchd.registry.refuse("cannot create ${r.deleting}")? }
+            let folder = "${r.deleting}/${pinch.home.now_ms()}-$n"
+            if remove_worktree(project, id, folder, r.env)? { let _ = folders.send(folder) }
+            "Removed the worktree; branch ${l.branch.clone() ?? "(detached)"} stays"
+        }
+        .Scratch => {
+            ensure_deletable(inspect_scratch(id, t, true))?
+            trash(id, r)?
+        }
+        .SessionTemp(folder) => {
+            ensure_deletable(inspect_session_temp(id, folder, running_dirs(r), true))?
+            trash(id, r)?
+        }
+        .Container => {
+            if !r.docker { return pinchd.registry.refuse("Docker is off for this scan")? }
+            for c in containers(r.home, false, r.env)? {
+                if c.id != id { continue }
+                ensure_deletable(judge_container(c, r))?
+                remove_container(r.home, id, r.env)?
+                return "Removed the container; its volumes stay"
+            }
+            pinchd.registry.refuse("The container is gone")?
+        }
+    }
+}
+
+priv fn next_staged(mut s: State) -> u64 { s.staged += 1; s.staged - 1 }
+
+/// Move into the Trash, so the user can still put it back.
+priv fn trash(path: str, r: Roots) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { pinch.home.Refused } {
+    if r.system_trash {
+        try { let _ = output("/usr/bin/trash", [path.clone()], r.env, 600)? } catch {
+            pinch.home.Refused { message } => pinchd.registry.refuse<()>("Can't move it to the Trash: $message")?
+        }
+        return "Moved to the Trash"
+    }
+    let name = pinch.paths.last_component(path)
+    let target = "${r.trash}/$name"
+    if pinch.home.exists(target) { target = "$target ${pinch.home.now_ms()}" }
+    try {
+        std.sys.Fs.make_dir_all(r.trash)?
+        std.sys.Fs.rename(path, target)?
+    } catch {
+        std.sys.IoError { kind, path: at } => pinchd.registry.refuse<()>("Can't move it to the Trash: ${pinch.home.io_text(std.sys.IoError { kind, path: at })}")?
+    }
+    "Moved to the Trash"
+}

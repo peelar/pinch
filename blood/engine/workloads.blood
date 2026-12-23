@@ -1,0 +1,253 @@
+/// Workloads: every command running on the Mac, found by watching processes, so the user can see
+/// and stop what an agent or a terminal started whether or not it went through Pinch.
+///
+/// A shell or an agent puts each command in its own process group, so a group is one workload. A
+/// group whose leader was started by a process that is not itself a group leader joins that
+/// process's workload (a test runner's web server). Leaders that start groups are hosts (shells,
+/// agents, terminals), and their commands stay separate.
+namespace pinchd.workloads
+
+/// One process group of a workload, with `(pid, start time)` of each member, oldest first.
+pub struct Group { pub pgid: u32, pub members: Vec<(u32, u64)> }
+
+/// A workload before it is described for clients.
+pub struct Found {
+    /// The root group first.
+    pub groups: Vec<Group>
+    pub pids: Vec<u32>
+    /// The process that names it: the root group's heaviest non-shell command.
+    pub representative: u32
+    /// Where to look for the agent or app it ran under.
+    pub origin: u32
+    pub started_at_s: u64
+    pub cpu_percent: f32
+    pub memory_bytes: u64
+}
+
+const SHELLS: [str; 9] = ["sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "nu", "login"]
+const SYSTEM_PREFIXES: [str; 5] = ["/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/", "/Library/Apple/"]
+
+/// Agent CLIs by executable or script name.
+const AGENTS: [(str, str); 7] = [
+    ("claude", "Claude Code")
+    ("codex", "Codex")
+    ("cursor-agent", "Cursor")
+    ("gemini", "Gemini CLI")
+    ("copilot", "Copilot")
+    ("opencode", "OpenCode")
+    ("zeron", "Zeron")
+]
+
+pub fn is_shell(name: str) -> bool {
+    let from: u64 = 0
+    while from < name.len() && name.byte(from) == '-' { from += 1 }
+    for shell in SHELLS {
+        if name[from..] == shell { return true }
+    }
+    false
+}
+
+/// macOS's own daemons: not something a person started.
+priv fn is_system(exe: str) -> bool {
+    for prefix in SYSTEM_PREFIXES {
+        if exe.starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// Inside an app bundle. Runtimes packaged as bundles inside a framework are not apps.
+priv fn in_app(exe: str) -> bool {
+    match pinchd.apps.program_app(exe) {
+        .Some(bundle) => !bundle.contains(".framework/")
+        .None => false
+    }
+}
+
+/// The leader of a group, or its oldest member once the leader has exited.
+priv fn head(procs: Map<u32, pinchd.Proc>, members: Vec<u32>, pgid: u32) -> u32 {
+    if procs.get_view(pgid) is .Some(p) && p.pgid == pgid { pgid } else { members[0] }
+}
+
+/// The workload a group belongs to when a non-leader member of another workload started its leader.
+priv fn joins(procs: Map<u32, pinchd.Proc>, groups: Set<u32>, pgid: u32) -> Option<u32> {
+    let .Some(leader) = procs.get_view(pgid) else { return .None }
+    if leader.pgid != pgid { return .None }
+    let .Some(up) = leader.parent else { return .None }
+    let .Some(parent) = procs.get_view(up) else { return .None }
+    if parent.pgid != pgid && parent.pid != parent.pgid && !parent.agent && groups.contains(parent.pgid) {
+        return .Some(parent.pgid)
+    }
+    .None
+}
+
+/// Group processes into workloads, heaviest first. `own_pgid` is Pinch's own group, `uid` the user.
+pub fn find(procs: Map<u32, pinchd.Proc>, own_pgid: u32, uid: u32) -> Vec<Found> {
+    let members: Map<u32, Vec<u32>> = Map.new()
+    for p in procs.values_view() {
+        // Without the kernel's record of a process there is no group to put it in.
+        if !p.known { continue }
+        members.push_entry(p.pgid, p.pid)
+    }
+    for i in 0..members.len() {
+        members.with_value_mut(i) { mut list =>
+            list.sort_by() { a, b =>
+                let x = pinchd.at(procs, a).started_at_s
+                let y = pinchd.at(procs, b).started_at_s
+                if x == y { a.cmp(b) } else { x.cmp(y) }
+            }
+        }
+    }
+    let groups: Set<u32> = Set.new()
+    for pgid in members.keys_view() {
+        if pgid <= 1 || pgid == own_pgid { continue }
+        let list = pinchd.at(members, pgid)
+        let mine = true
+        for pid in list[..] {
+            if pinchd.at(procs, pid).uid != uid { mine = false }
+        }
+        if !mine { continue }
+        let .Some(exe) = pinchd.at(procs, head(procs, list, pgid)).exe else { continue }
+        if !in_app(exe) && !is_system(exe) { let _ = groups.insert(pgid) }
+    }
+    let nested: Map<u32, Vec<u32>> = Map.new()
+    for pgid in groups.items_view() {
+        let root = pgid
+        for _ in 0..64 {
+            let .Some(next) = joins(procs, groups, root) else { break }
+            root = next
+        }
+        nested.push_entry(root, pgid)
+    }
+    let found: Vec<Found> = []
+    for root in nested.keys_view() {
+        let order: Vec<u32> = [root]
+        let rest: Vec<u32> = []
+        for pgid in pinchd.at(nested, root)[..] {
+            if pgid != root { rest.push(pgid) }
+        }
+        rest.sort()
+        for pgid in rest { order.push(pgid) }
+        let listed: Vec<Group> = []
+        let pids: Vec<u32> = []
+        let cpu: f32 = 0.0
+        let memory: u64 = 0
+        for pgid in order {
+            let all: Vec<(u32, u64)> = []
+            for pid in pinchd.at(members, pgid)[..] {
+                let p = pinchd.at(procs, pid)
+                all.push((pid, p.started_at_s))
+                pids.push(pid)
+                cpu += p.cpu_percent
+                memory += p.memory_bytes
+            }
+            listed.push(Group { pgid, members: all })
+        }
+        let own = pinchd.at(members, root)
+        let first = head(procs, own, root)
+        found.push(Found {
+            groups: listed
+            representative: representative(procs, own, pids) ?? first
+            pids
+            origin: first
+            started_at_s: pinchd.at(procs, own[0]).started_at_s
+            cpu_percent: cpu
+            memory_bytes: memory
+        })
+    }
+    found.sort_by() { a, b => b.memory_bytes.cmp(a.memory_bytes) }
+    found
+}
+
+/// The command a group runs: of the processes a shell (or nothing in the group) started, the one
+/// heading the most memory. In `cargo build | tail` that is cargo, not tail.
+priv fn representative(procs: Map<u32, pinchd.Proc>, group: Vec<u32>, all: Vec<u32>) -> Option<u32> {
+    let children: Map<u32, Vec<u32>> = Map.new()
+    for pid in all {
+        if pinchd.at(procs, pid).parent is .Some(up) { children.push_entry(up, pid) }
+    }
+    let best: Option<u32> = .None
+    let best_memory: u64 = 0
+    // The group is ordered oldest first, so a tie keeps the older process.
+    for pid in group {
+        let p = pinchd.at(procs, pid)
+        if is_shell(p.name) { continue }
+        if p.parent is .Some(up) && group.contains(up) && !is_shell(pinchd.at(procs, up).name) { continue }
+        let total = p.memory_bytes
+        let seen: Set<u32> = Set.new()
+        let stack: Vec<u32> = [pid]
+        while (try stack.pop()).ok() is .Some(at) {
+            if !seen.insert(at) { continue }
+            let .Some(below) = children.get_view(at) else { continue }
+            for child in below[..] {
+                total += pinchd.at(procs, child).memory_bytes
+                stack.push(child)
+            }
+        }
+        if best.is_none() || total > best_memory {
+            best = .Some(pid)
+            best_memory = total
+        }
+    }
+    best
+}
+
+pub fn agent_label(name: str, command: Vec<str>) -> Option<str> {
+    for (cli, label) in AGENTS {
+        if pinch.paths.file_name(name) == cli { return .Some(label.clone()) }
+        // Agent CLIs written in JavaScript run as `node /path/to/cli`.
+        for i in 0..std.num.min(command.len(), 2) {
+            if pinch.paths.file_name(command[i]) == cli { return .Some(label.clone()) }
+        }
+    }
+    .None
+}
+
+/// A short name for a command line: `pnpm test:e2e`, `playwright test`.
+pub fn command_name(command: Vec<str>, fallback: str) -> str {
+    if command.is_empty() { return fallback.clone() }
+    let first = pinch.paths.file_name(command[0])
+    let next: u64 = 1
+    let program = std.text.ascii_lower_str(first)
+    let runtime = program == "node" || program == "bun" || program == "deno" || program == "ruby" || program.starts_with("python")
+    if runtime && command.len() > 1 && !command[1].starts_with("-") {
+        first = pinch.paths.file_name(command[1])
+        next = 2
+    }
+    let words: Vec<str> = [first]
+    for i in next..command.len() {
+        if words.len() == 4 { break }
+        let word = command[i]
+        if word.is_empty() { continue }
+        words.push(if word.contains("/") { pinch.paths.file_name(word) } else { word.clone() })
+    }
+    std.text.join(words, " ")
+}
+
+/// Whether the Mac is struggling. Memory pressure is the kernel's own sustained judgement, so it
+/// counts at once; CPU must stay near full for several samples, and calm must last before it ends.
+pub struct StrainTracker { busy: u32 = 0, calm: u32 = 0, current: Option<pinch.proto.Strain> = .None }
+
+const CPU_BUSY_PERCENT: f32 = 85.0
+/// Samples, two seconds apart.
+const BUSY_SAMPLES: u32 = 5
+const CALM_SAMPLES: u32 = 5
+
+pub fn StrainTracker.update(mut t: StrainTracker, system: pinch.proto.SystemMetrics, now_ms: u64) -> Option<pinch.proto.Strain> {
+    let critical = system.memory_pressure == .Some(.Critical)
+    let pressure = critical || system.memory_pressure == .Some(.Warning)
+    let cpu_busy = (system.cpu_percent ?? 0.0) >= CPU_BUSY_PERCENT
+    t.busy = if cpu_busy { t.busy + 1 } else { 0 }
+    let cpu = if t.current.is_some() { cpu_busy } else { t.busy >= BUSY_SAMPLES }
+    if pressure || cpu {
+        t.calm = 0
+        let since_ms = if t.current is .Some(s) { s.since_ms } else { now_ms }
+        t.current = .Some(pinch.proto.Strain { since_ms, cause: if pressure { .Memory } else { .Cpu }, critical })
+    } else if t.current.is_some() {
+        t.calm += 1
+        if t.calm >= CALM_SAMPLES {
+            t.current = .None
+            t.calm = 0
+        }
+    }
+    t.current
+}
