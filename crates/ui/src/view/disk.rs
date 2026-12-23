@@ -37,18 +37,16 @@ impl Popover {
     }
 
     fn delete(&mut self, ids: Vec<String>, tx: &mut Tx) {
-        if self.deleting {
-            return;
-        }
-        self.deleting = true;
+        self.deleting.extend(ids.iter().cloned());
         let mode = self.mode;
         self.background(
             move || {
-                let result = request(&Request::DeleteLeftovers { ids });
-                (result, fetch(), super::fetch(mode))
+                let result = request(&Request::DeleteLeftovers { ids: ids.clone() });
+                (ids, result, fetch(), super::fetch(mode))
             },
-            |s, (result, report, snapshot), _| {
-                s.deleting = false;
+            |s, (ids, result, report, snapshot), _| {
+                // One the engine refused shows again, with its reason.
+                s.deleting.retain(|id| !ids.contains(id));
                 s.apply(snapshot, None);
                 s.disk = report.or(s.disk.take());
                 s.snapshot.error = match result {
@@ -253,7 +251,7 @@ fn group_row(s: &Popover, group: &Group, theme: Theme, images: Option<&ImageCach
     let ids: Vec<String> = group.items.iter().map(|l| l.id.clone()).collect();
     let mut actions = Vec::new();
     let (button, tooltip) = verb(first.kind);
-    if deletable && !s.deleting {
+    if deletable {
         let confirm_key = key.clone();
         actions.push(
             icon_button(
@@ -307,7 +305,12 @@ pub fn view(s: &Popover, theme: Theme, images: Option<&ImageCache>) -> El {
     let report = s.disk.as_ref();
     let scanning = report.is_some_and(|r| r.scanning);
     let (deletable, kept): (Vec<&Leftover>, Vec<&Leftover>) = report
-        .map(|r| r.leftovers.iter().partition(|l| l.deletable))
+        .map(|r| {
+            r.leftovers
+                .iter()
+                .filter(|l| !s.deleting.contains(&l.id))
+                .partition(|l| l.deletable)
+        })
         .unwrap_or_default();
     let total = |items: &[&Leftover]| {
         let known = items.iter().filter_map(|l| l.freeable_bytes).sum::<u64>();
@@ -324,7 +327,7 @@ pub fn view(s: &Popover, theme: Theme, images: Option<&ImageCache>) -> El {
             kept.len()
         ),
     };
-    let status = if s.deleting {
+    let status = if !s.deleting.is_empty() {
         Some("Deleting…")
     } else if scanning {
         Some("Scanning…")
@@ -359,10 +362,9 @@ pub fn view(s: &Popover, theme: Theme, images: Option<&ImageCache>) -> El {
     let mut list = col().key("disk-list").pb(8.0);
     if !deletable.is_empty() {
         let ids: Vec<String> = deletable.iter().map(|l| l.id.clone()).collect();
-        let mut header = section_label(format!("SAFE TO DELETE · {}", deletable.len()), theme)
-            .child(el().grow(1.0));
-        if !s.deleting {
-            header = header.child(
+        let header = section_label(format!("SAFE TO DELETE · {}", deletable.len()), theme)
+            .child(el().grow(1.0))
+            .child(
                 header_action(
                     "delete-all",
                     format!("Delete these {} · {}", deletable.len(), total(&deletable)),
@@ -371,7 +373,6 @@ pub fn view(s: &Popover, theme: Theme, images: Option<&ImageCache>) -> El {
                 )
                 .on_press(|s: &mut Popover| s.confirm = Some("delete-all".into())),
             );
-        }
         let mut safe = section_box("disk-safe", theme).child(header);
         if s.confirm.as_deref() == Some("delete-all") {
             safe = safe.child(

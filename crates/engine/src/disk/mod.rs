@@ -16,7 +16,7 @@ mod threads;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -46,11 +46,14 @@ pub struct Roots {
     trash: PathBuf,
     docker: bool,
     cache: PathBuf,
+    /// Removed worktrees whose files are still being deleted.
+    deleting: PathBuf,
 }
 
 impl Roots {
     pub fn from_env() -> Self {
         let cache = pinch_client::home().join("disk.json");
+        let deleting = pinch_client::home().join("deleting");
         if let Some(dir) = std::env::var_os("PINCH_DISK_HOME") {
             let home = PathBuf::from(dir);
             return Self {
@@ -59,6 +62,7 @@ impl Roots {
                 trash: home.join(".Trash"),
                 docker: false,
                 cache,
+                deleting,
                 home,
             };
         }
@@ -71,6 +75,7 @@ impl Roots {
             trash: home.join(".Trash"),
             docker: true,
             cache,
+            deleting,
             home,
         }
     }
@@ -169,6 +174,8 @@ impl Disk {
 
     /// Scan shortly after startup and then every few hours.
     pub fn start(self: &Arc<Self>) {
+        // Finish what an earlier engine was still deleting when it quit.
+        self.purge(children(&self.roots.deleting));
         let disk = Arc::clone(self);
         std::thread::spawn(move || {
             std::thread::sleep(FIRST_SCAN_AFTER);
@@ -210,6 +217,8 @@ impl Disk {
         {
             let mut cache = self.lock();
             let mut found = found;
+            // Drop what was deleted while this scan looked around.
+            found.retain(|(l, _)| l.kind == LeftoverKind::Container || Path::new(&l.path).exists());
             for (leftover, _) in &mut found {
                 if leftover.kind == LeftoverKind::Container || leftover.freeable_bytes.is_some() {
                     continue;
@@ -294,16 +303,17 @@ impl Disk {
     }
 
     /// Check each leftover again, from scratch, and remove it only if it is
-    /// still safe to.
-    pub fn delete(&self, ids: &[String]) -> Vec<Deletion> {
+    /// still safe to. A worktree's files are deleted in the background.
+    pub fn delete(self: &Arc<Self>, ids: &[String]) -> Vec<Deletion> {
         let threads = Threads::load(&self.roots.home);
+        let mut staged = Vec::new();
         let mut results = Vec::new();
         for id in ids {
             let source = self.lock().sources.get(id).cloned();
             let result = match source {
                 None => Err("Not in the last scan; scan again first".to_string()),
                 Some(source) => self
-                    .delete_one(id, &source, &threads)
+                    .delete_one(id, &source, &threads, &mut staged)
                     .map_err(|e| format!("{e:#}")),
             };
             {
@@ -328,10 +338,44 @@ impl Disk {
                 result,
             });
         }
+        self.purge(staged);
         results
     }
 
-    fn delete_one(&self, id: &str, source: &Source, threads: &Threads) -> Result<String> {
+    /// Delete removed worktrees' files in the background, one at a time.
+    /// What an exit or an error leaves behind is tried again at startup.
+    fn purge(self: &Arc<Self>, staged: Vec<PathBuf>) {
+        if staged.is_empty() {
+            return;
+        }
+        let disk = Arc::clone(self);
+        std::thread::spawn(move || {
+            for folder in staged {
+                if let Err(e) = std::fs::remove_dir_all(&folder) {
+                    let note = format!("Couldn't finish deleting {}: {e}", folder.display());
+                    eprintln!("{note}");
+                    disk.lock().report.notes.push(note);
+                }
+            }
+        });
+    }
+
+    /// Where to move a worktree so its files can be deleted later.
+    fn staging_path(&self) -> Result<PathBuf> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        std::fs::create_dir_all(&self.roots.deleting)?;
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        Ok(self.roots.deleting.join(format!("{}-{n}", now_ms())))
+    }
+
+    /// Adds a removed worktree's folder to `staged` when its files remain.
+    fn delete_one(
+        &self,
+        id: &str,
+        source: &Source,
+        threads: &Threads,
+        staged: &mut Vec<PathBuf>,
+    ) -> Result<String> {
         let path = PathBuf::from(id);
         if *source != Source::Container && self.busy_in(&path) {
             bail!("A process is running in it");
@@ -345,7 +389,10 @@ impl Disk {
                 let Some(project) = project.filter(|p| p.is_dir()) else {
                     bail!("Its repository is gone");
                 };
-                git::remove(&project, &path)?;
+                let folder = self.staging_path()?;
+                if git::remove(&project, &path, &folder)? {
+                    staged.push(folder);
+                }
                 Ok(format!(
                     "Removed the worktree; branch {} stays",
                     leftover.branch.as_deref().unwrap_or("(detached)")
@@ -364,7 +411,7 @@ impl Disk {
                 if !self.roots.docker {
                     bail!("Docker is off for this scan");
                 }
-                let containers = docker::containers(&self.roots.home)?.unwrap_or_default();
+                let containers = docker::containers(&self.roots.home, false)?.unwrap_or_default();
                 let Some(container) = containers.iter().find(|c| c.id == id) else {
                     bail!("The container is gone");
                 };
@@ -517,7 +564,7 @@ fn scan(roots: &Roots) -> (Vec<(Leftover, Source)>, Vec<String>) {
         }
     }
     let containers = if roots.docker {
-        match docker::containers(&roots.home) {
+        match docker::containers(&roots.home, true) {
             Ok(list) => list.unwrap_or_default(),
             Err(e) => {
                 notes.push(format!("Couldn't list Docker containers: {e:#}"));
@@ -627,7 +674,7 @@ fn running_container_dirs(roots: &Roots) -> Vec<PathBuf> {
     if !roots.docker {
         return Vec::new();
     }
-    docker::containers(&roots.home)
+    docker::containers(&roots.home, false)
         .ok()
         .flatten()
         .unwrap_or_default()
@@ -1173,6 +1220,7 @@ mod tests {
             trash: root.join("Trash"),
             docker: false,
             cache: root.join("disk.json"),
+            deleting: root.join("deleting"),
         });
         disk.scan_now();
         let report = disk.report();
@@ -1223,6 +1271,23 @@ mod tests {
             .find(|l| l.path.ends_with("/race"))
             .unwrap();
         assert!(!race.deletable, "a refusal shows until the next scan");
+
+        // Files of removed worktrees go in the background, and a new engine
+        // finishes what the last one left.
+        let deleting = root.join("deleting");
+        let emptied = || {
+            for _ in 0..200 {
+                if children(&deleting).is_empty() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            false
+        };
+        assert!(emptied());
+        std::fs::create_dir_all(deleting.join("interrupted/node_modules")).unwrap();
+        disk.start();
+        assert!(emptied());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

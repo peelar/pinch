@@ -415,10 +415,15 @@ cloned checkout overstates. Results persist in `disk.json`. In the popover's
 Disk tab, one Compose project's containers and all session folders share a row.
 
 Deleting checks each item again first; a refusal shows as the item's reason
-until the next scan. Worktrees go through `git worktree remove` without
-`--force`, so git refuses changes and locks and the branch stays; removal has
-no short deadline, since stopping it halfway would leave a broken checkout, and
-the client waits for `DeleteLeftovers` without a read timeout. Folders move to the
+until the next scan. The popover hides the row as soon as the user confirms. A
+worktree with changes, submodules, or a lock is refused, and its branch always
+stays. Others move to `deleting/` in the state directory, `git worktree remove`
+without `--force` drops git's record of them, and a background thread then
+deletes their files, so space frees up shortly after the reply; the next engine
+start finishes an interrupted deletion. On another volume the move fails and git
+deletes the files itself. That has no short deadline, since stopping it halfway
+would leave a broken checkout, and the client waits for `DeleteLeftovers`
+without a read timeout. Folders move to the
 Trash through macOS's `/usr/bin/trash`, so Finder's Put Back works; containers
 go through `docker rm` without `-f`, keeping their volumes. A scan requested
 while one runs starts again once it finishes. Discovery, judging, and removal

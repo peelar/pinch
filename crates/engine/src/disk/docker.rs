@@ -50,13 +50,17 @@ struct Row {
 }
 
 /// Compose containers on this machine. `Ok(None)` when Docker is not
-/// installed or its engine is not running.
-pub fn containers(home: &Path) -> Result<Option<Vec<Container>>> {
+/// installed or its engine is not running. Docker walks every container's
+/// files to report sizes, so ask for them only when they are shown.
+pub fn containers(home: &Path, sizes: bool) -> Result<Option<Vec<Container>>> {
     let Some(docker) = cli(home) else {
         return Ok(None);
     };
     let mut ps = Command::new(docker);
-    ps.args(["ps", "--all", "--size", "--format", "{{json .}}"]);
+    ps.args(["ps", "--all", "--format", "{{json .}}"]);
+    if sizes {
+        ps.arg("--size");
+    }
     let output = command::run(ps, Duration::from_secs(30))?;
     if !output.status.success() {
         // `Cannot connect to the Docker daemon`: nothing to report.

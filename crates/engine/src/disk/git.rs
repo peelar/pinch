@@ -242,14 +242,51 @@ fn merged_into_default(worktree: &Path) -> Result<bool> {
     Ok(merged.lines().next() == Some(default_tree.trim()))
 }
 
-/// Remove a worktree the way git does it: git refuses when it has changes or
-/// untracked files, or is locked. Its branch stays.
-pub fn remove(project: &Path, worktree: &Path) -> Result<()> {
-    let mut remove = git(project);
-    remove.arg("worktree").arg("remove").arg(worktree);
+/// Remove a worktree; its branch stays. Unlinking a checkout full of
+/// dependencies takes seconds to minutes, so move it to `staged`, let git
+/// forget it, and return true: the caller then deletes `staged`.
+///
+/// Git skips its own checks for a folder that is already gone, apart from
+/// the lock, so make them here. Where the move can't work, git removes the
+/// folder itself and this returns false.
+pub fn remove(project: &Path, worktree: &Path, staged: &Path) -> Result<bool> {
+    let mut forget = git(project);
+    forget.arg("worktree").arg("remove").arg(worktree);
     // Stopping git halfway would leave a half-deleted checkout, so give a
     // checkout with hundreds of thousands of files all the time it needs.
-    command::stdout(remove, Duration::from_secs(60 * 60)).map(|_| ())
+    let forget = || command::stdout(forget, Duration::from_secs(60 * 60));
+
+    // Git refuses submodules, whose commits may exist nowhere else.
+    if has_submodules(worktree)? {
+        return forget().map(|_| false);
+    }
+    let mut status = git(worktree);
+    status.args(["status", "--porcelain=v1", "--untracked-files=normal"]);
+    if !output(status)?.is_empty() {
+        bail!("It has uncommitted changes");
+    }
+    // Fails when `staged` is on another volume.
+    if std::fs::rename(worktree, staged).is_err() {
+        return forget().map(|_| false);
+    }
+    if let Err(why) = forget() {
+        std::fs::rename(staged, worktree)
+            .with_context(|| format!("{why:#}; it is now at {}", staged.display()))?;
+        return Err(why);
+    }
+    Ok(true)
+}
+
+fn has_submodules(worktree: &Path) -> Result<bool> {
+    if worktree_git_dir(worktree).is_some_and(|dir| dir.join("modules").is_dir()) {
+        return Ok(true);
+    }
+    let mut files = git(worktree);
+    files.args(["ls-files", "--stage", "-z"]);
+    // Mode 160000 marks a commit of another repository.
+    Ok(output(files)?
+        .split('\0')
+        .any(|entry| entry.starts_with("160000 ")))
 }
 
 #[cfg(test)]
@@ -346,6 +383,55 @@ mod tests {
 
         std::fs::remove_dir_all(main.join(".git/worktrees")).unwrap();
         assert!(!inspect(&wt).unwrap().registered);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn removing_keeps_what_git_refuses_to_remove() {
+        let root = std::env::temp_dir().join(format!("pinch-remove-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let main = root.join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        sh(&main, &["init", "-q", "-b", "main"]);
+        sh(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let add = |name: &str| {
+            let path = root.join(name);
+            let args = ["worktree", "add", "-q", "-b", name, path.to_str().unwrap()];
+            sh(&main, &args);
+            path
+        };
+        let staged = root.join("staged");
+
+        let locked = add("locked");
+        sh(&main, &["worktree", "lock", locked.to_str().unwrap()]);
+        assert!(remove(&main, &locked, &staged).is_err());
+        assert!(locked.join(".git").exists(), "it is back in place");
+        assert!(!staged.exists());
+
+        let edited = add("edited");
+        std::fs::write(edited.join("new.txt"), "work").unwrap();
+        assert!(remove(&main, &edited, &staged).is_err());
+        assert!(edited.join("new.txt").exists());
+
+        let nested = add("nested");
+        let lib = nested.join("lib");
+        std::fs::create_dir(&lib).unwrap();
+        sh(&lib, &["init", "-q"]);
+        sh(&lib, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        sh(&nested, &["add", "lib"]);
+        sh(&nested, &["commit", "-q", "-m", "submodule"]);
+        assert!(remove(&main, &nested, &staged).is_err());
+        assert!(lib.join(".git").exists());
+
+        let clean = add("clean");
+        assert!(remove(&main, &clean, &staged).unwrap());
+        assert!(!clean.exists() && staged.exists());
+        assert!(!main.join(".git/worktrees/clean").exists());
+
+        // Without a place to move it to, git deletes the files itself.
+        let slow = add("slow");
+        assert!(!remove(&main, &slow, &root.join("missing/staged")).unwrap());
+        assert!(!slow.exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

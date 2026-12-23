@@ -1,6 +1,7 @@
 //! The popover: a live list of processes with pending decisions on top, and
 //! a log view you drill into.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -341,8 +342,8 @@ pub struct Popover {
     /// The last disk report; the poller refreshes it while Disk is open.
     pub disk: Option<DiskReport>,
     pub disk_open: Arc<AtomicBool>,
-    /// A deletion is running; its buttons wait for it.
-    deleting: bool,
+    /// Leftovers being deleted, hidden until the engine answers.
+    deleting: HashSet<String>,
     pub images: Option<ImageCache>,
     pub handle: Option<AppHandle<Popover>>,
     /// Whether the window has keyboard focus.
@@ -364,7 +365,7 @@ impl Popover {
             logs_for: Arc::default(),
             disk: None,
             disk_open: Arc::default(),
-            deleting: false,
+            deleting: HashSet::new(),
             images: None,
             handle: None,
             focused: false,
@@ -2457,6 +2458,46 @@ mod tests {
         assert_eq!(rt.state.screen, Screen::List);
         tap(&mut rt, "meter-disk");
         assert_eq!(rt.state.screen, Screen::Disk);
+    }
+
+    #[test]
+    fn a_row_being_deleted_is_hidden_until_the_engine_answers() {
+        let mut rt = runtime(Snapshot::default());
+        let leftover = |path: &str| pinch_proto::Leftover {
+            id: path.into(),
+            kind: pinch_proto::LeftoverKind::Worktree,
+            tool: None,
+            path: path.into(),
+            project: None,
+            branch: None,
+            freeable_bytes: Some(1),
+            modified_ms: None,
+            deletable: true,
+            reasons: vec![],
+        };
+        let report = DiskReport {
+            leftovers: vec![leftover("a"), leftover("b")],
+            ..Default::default()
+        };
+        rt.state.set_screen(Screen::Disk);
+        rt.state.disk = Some(report.clone());
+        rt.state.deleting.insert("a".into());
+        rt.invalidate();
+        rt.frame(0.1);
+        assert!(rt.find("delete-a").is_none());
+        assert!(rt.find("delete-b").is_some());
+
+        // The poller still reports it while the engine checks it.
+        rt.state.disk = Some(report);
+        rt.invalidate();
+        rt.frame(0.1);
+        assert!(rt.find("delete-a").is_none());
+
+        // Refused: it shows again.
+        rt.state.deleting.clear();
+        rt.invalidate();
+        rt.frame(0.1);
+        assert!(rt.find("delete-a").is_some());
     }
 
     #[test]
