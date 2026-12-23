@@ -1,5 +1,13 @@
 # pinch
 
+## 0.9.2
+
+### Patch Changes
+
+- 071734b: Pinch starts when reopened right after quitting
+
+  Reopening Pinch within a tenth of a second of quitting could leave it not running at all.
+
 ## 0.9.1
 
 ### Patch Changes
