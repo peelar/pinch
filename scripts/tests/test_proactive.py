@@ -48,6 +48,14 @@ class ProactiveTests(unittest.TestCase):
             self.log.close()
             self.temp.cleanup()
 
+    def test_engine_started_right_after_quit_keeps_running(self):
+        old = self.engine
+        self.rpc({"type": "shutdown"})
+        self.start_engine()
+        old.wait(timeout=5)
+        self.assertEqual(self.snapshot()["type"], "snapshot")
+        self.assertIsNone(self.engine.poll())
+
     def rpc(self, request):
         with socket.socket(socket.AF_UNIX) as connection:
             connection.settimeout(10)

@@ -51,7 +51,9 @@ async fn handle(
     let mut line = String::new();
     BufReader::new(read).read_line(&mut line).await?;
 
-    let response = match serde_json::from_str::<Request>(&line) {
+    let request = serde_json::from_str::<Request>(&line);
+    let quitting = matches!(request, Ok(Request::Shutdown));
+    let response = match request {
         // Engine calls can block (restart waits for the old process to die).
         Ok(request) => tokio::task::spawn_blocking(move || {
             dispatch(&engine, request, &*notifications, &updates)
@@ -67,7 +69,12 @@ async fn handle(
 
     let mut out = serde_json::to_vec(&response).unwrap_or_default();
     out.push(b'\n');
-    write.write_all(&out).await?;
+    let sent = write.write_all(&out).await;
+    if quitting {
+        // Even if the client left without its reply; managed processes live on.
+        std::process::exit(0);
+    }
+    sent?;
     write.shutdown().await
 }
 
@@ -170,12 +177,9 @@ fn dispatch(
                 Response::Ok
             }
             Request::Shutdown => {
-                // Reply first, then go; managed processes live on.
-                std::thread::spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    let _ = std::fs::remove_file(socket_path());
-                    std::process::exit(0);
-                });
+                // Before the reply: an engine started right after it must not
+                // find this one still answering and leave. `handle` then exits.
+                let _ = std::fs::remove_file(socket_path());
                 Response::Ok
             }
         })
